@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -174,9 +175,32 @@ class Suite(BaseModel):
         return s
 
 
-def load_suite(path: str | Path) -> Suite:
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+def package_dir() -> Path:
+    """Каталог пакета; в сборке PyInstaller (onefile) данные распакованы в sys._MEIPASS."""
+    base = getattr(sys, "_MEIPASS", None)
+    return Path(base) / "llmverify" if base else Path(__file__).parent
+
+
+BUILTIN_SUITES_DIR = package_dir() / "suites"
+DEFAULT_SUITE_PATH = BUILTIN_SUITES_DIR / "default.yaml"
+
+
+def builtin_suites() -> list[str]:
+    return sorted(p.stem for p in BUILTIN_SUITES_DIR.glob("*.yaml"))
+
+
+def resolve_suite_path(ref: str | Path, base_dir: Path | None = None) -> Path:
+    """Путь к suite: существующий файл (относительно base_dir или cwd) либо имя встроенного набора."""
+    p = Path(ref)
+    candidates = [p] if p.is_absolute() else ([base_dir / p] if base_dir else []) + [p]
+    for c in candidates:
+        if c.is_file():
+            return c
+    if p.suffix == "" and p.name == str(ref) and (BUILTIN_SUITES_DIR / f"{p.name}.yaml").is_file():
+        return BUILTIN_SUITES_DIR / f"{p.name}.yaml"
+    raise FileNotFoundError(f"suite {str(ref)!r} не найден (встроенные: {', '.join(builtin_suites())})")
+
+
+def load_suite(path: str | Path, base_dir: Path | None = None) -> Suite:
+    data = yaml.safe_load(resolve_suite_path(path, base_dir).read_text(encoding="utf-8"))
     return Suite.model_validate(data)
-
-
-DEFAULT_SUITE_PATH = Path(__file__).parent / "suites" / "default.yaml"

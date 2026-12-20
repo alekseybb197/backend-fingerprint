@@ -2,8 +2,9 @@ FROM python:3.13-slim
 
 RUN useradd --create-home --uid 10001 app
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Только рабочие зависимости: requirements.txt — полный freeze окружения разработки (pytest, PyInstaller).
+COPY requirements-runtime.txt .
+RUN pip install --no-cache-dir -r requirements-runtime.txt
 COPY llmverify ./llmverify
 
 USER app

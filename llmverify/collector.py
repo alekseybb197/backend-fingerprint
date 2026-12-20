@@ -15,6 +15,8 @@ from llmverify.probes import Suite
 
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
+# Ответы, которыми endpoint сообщает «параметр не поддерживается», а не временный сбой.
+UNSUPPORTED_STATUSES = {400, 404, 422, 501}
 
 
 def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any]) -> tuple[dict[str, str], str]:
@@ -123,9 +125,14 @@ async def collect(
                 fp.capabilities["logprobs"] = True
                 lp_first = (p0.id, parsed)
             else:
-                err("lp: провайдер не вернул logprobs")
+                # Отсутствие возможности — свойство endpoint, а не сбой сбора: план это учтёт.
+                fp.notices.append("lp: провайдер не вернул logprobs")
         except APIError as e:
-            err(f"lp: запрос logprobs отклонён: {e}")
+            if e.status in UNSUPPORTED_STATUSES:
+                fp.notices.append(f"lp: параметр logprobs не поддерживается: {e}")
+            else:
+                # Сетевой сбой или 5xx после ретраев: возможность не определена, это ошибка сбора.
+                err(f"lp: не удалось проверить поддержку logprobs: {e}")
 
     # План фиксируется после определения capabilities, но до выполнения заданий.
     # Благодаря этому отсутствие logprobs не выглядит как потеря половины снимка,

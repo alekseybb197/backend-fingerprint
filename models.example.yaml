@@ -1,0 +1,44 @@
+# Список моделей для `llmverify scan`. Секреты — только имена переменных окружения.
+# Относительные пути к suite считаются от каталога этого файла; "default" — встроенный набор.
+defaults:
+  suite: default
+  probe_fraction: 1.0     # для эталонов — всегда полный набор
+  concurrency: 4
+
+endpoints:
+  local-vllm:
+    base_url: http://localhost:8000/v1
+  official:
+    base_url: https://api.vendor.example/v1
+    api_key_env: VENDOR_KEY
+  provider-x:
+    base_url: https://api.provider-x.example/v1
+    api_key_env: PROVIDER_X_KEY
+    timeout_s: 180
+
+models:
+  # Доверенные эталоны: свои веса в нужном формате или официальный API вендора.
+  - label: qwen2.5-coder-32b@bf16
+    endpoint: local-vllm
+    model: Qwen/Qwen2.5-Coder-32B-Instruct
+    trusted: true
+  - label: qwen3-32b@bf16-nothink
+    endpoint: local-vllm
+    model: Qwen/Qwen3-32B
+    trusted: true
+    extra_body: {chat_template_kwargs: {enable_thinking: false}}
+
+  # Модели провайдера. reference — за какую модель её выдают; без него ищется ближайший эталон.
+  - label: provider-x/qwen-coder
+    endpoint: provider-x
+    model: qwen-coder-32b
+    reference: qwen2.5-coder-32b@bf16
+  - label: provider-x/qwen3
+    endpoint: provider-x
+    model: qwen3-32b
+    reference: qwen3-32b@bf16-nothink
+    extra_body: {chat_template_kwargs: {enable_thinking: false}}   # должен совпадать с эталоном
+  - label: provider-x/cheap-unknown
+    endpoint: provider-x
+    model: fast-coder           # что это на самом деле? scan покажет ближайший эталон
+    probe_fraction: 0.5

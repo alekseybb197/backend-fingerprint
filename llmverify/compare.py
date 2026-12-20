@@ -258,20 +258,42 @@ def check_collection(c: Fingerprint, th: Thresholds) -> CheckResult:
 
 
 def check_endpoint_metadata(c: Fingerprint, r: Fingerprint) -> CheckResult:
-    """Диагностика недоверенных полей ответа; на подмену сама по себе не указывает."""
-    model_changed = bool(c.observed_models and r.observed_models and c.observed_models != r.observed_models)
-    sf_changed = bool(c.observed_system_fingerprints and r.observed_system_fingerprints
-                      and c.observed_system_fingerprints != r.observed_system_fingerprints)
+    """Диагностика недоверенных полей ответа; на подмену сама по себе не указывает.
+
+    Сравниваются множества значений, а не счётчики: число запросов зависит от
+    probe_fraction и ошибок, поэтому сравнение словарей со счётчиками давало
+    ложный warn на каждом аудите с подмножеством проб. Имена моделей сопоставимы
+    только в пределах одного endpoint: локальный vLLM и провайдер называют одну
+    модель по-разному.
+    """
+    c_models, r_models = set(c.observed_models), set(r.observed_models)
+    c_sf, r_sf = set(c.observed_system_fingerprints), set(r.observed_system_fingerprints)
     metrics = {"candidate_models": c.observed_models, "reference_models": r.observed_models,
                "candidate_system_fingerprints": c.observed_system_fingerprints,
                "reference_system_fingerprints": r.observed_system_fingerprints}
-    if model_changed or sf_changed:
+    if not (c_models or c_sf):
+        return CheckResult(name="endpoint_metadata", status="skip", metrics=metrics,
+                           detail="endpoint не возвращает диагностические метаданные")
+    problems = []
+    # Несколько разных model/system_fingerprint внутри одного снимка — признак маршрутизации
+    # запросов на разные бэкенды (частичная подмена), независимо от эталона.
+    if len(c_models) > 1:
+        problems.append(f"в одном снимке endpoint вернул {len(c_models)} разных model: {sorted(c_models)}")
+    if len(c_sf) > 1:
+        problems.append(f"в одном снимке {len(c_sf)} разных system_fingerprint")
+    same_endpoint = (c.endpoint.base_url == r.endpoint.base_url and c.endpoint.model == r.endpoint.model)
+    if same_endpoint:
+        if c_models and r_models and c_models != r_models:
+            problems.append(f"model изменился относительно эталона: {sorted(r_models)} → {sorted(c_models)}")
+        if c_sf and r_sf and not (c_sf & r_sf):
+            problems.append("system_fingerprint изменился относительно эталона")
+    metrics["same_endpoint"] = same_endpoint
+    if problems:
         return CheckResult(name="endpoint_metadata", status="warn", metrics=metrics,
-                           detail="изменились model/system_fingerprint; поля недоверенные, но полезны для расследования drift")
-    if c.observed_models or c.observed_system_fingerprints:
-        return CheckResult(name="endpoint_metadata", status="pass", metrics=metrics,
-                           detail="доступные метаданные endpoint не изменились")
-    return CheckResult(name="endpoint_metadata", status="skip", detail="endpoint не возвращает диагностические метаданные")
+                           detail="; ".join(problems) + " (поля недоверенные, сигнал для расследования)")
+    detail = ("метаданные endpoint согласованы" if same_endpoint
+              else "метаданные согласованы внутри снимка; с эталоном не сравниваются (другой endpoint)")
+    return CheckResult(name="endpoint_metadata", status="pass", metrics=metrics, detail=detail)
 
 
 # --- итог ---------------------------------------------------------------
@@ -325,34 +347,46 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
 WEIGHTS = {"tokenizer": 3.0, "logprobs": 3.0, "samples": 2.0, "behavior": 1.0}
 
 
-def identify(c: Fingerprint, library: Library) -> list[dict[str, Any]]:
+def fingerprint_distance(a: Fingerprint, b: Fingerprint) -> tuple[float, dict[str, float]] | None:
+    """Симметричное расстояние между отпечатками: 0 — неотличимы, 1 — максимально далеки.
+
+    Компоненты считаются только по общим пробам (с совпадающим хешем). None — общих проб нет.
+    """
+    comp: dict[str, float] = {}
+    tok_ids = [i for i in _common(a, b, "tok") if i in a.tokenizer_deltas and i in b.tokenizer_deltas]
+    if tok_ids:
+        comp["tokenizer"] = sum(a.tokenizer_deltas[i] != b.tokenizer_deltas[i] for i in tok_ids) / len(tok_ids)
+    lp_ids = [i for i in _common(a, b, "lp") if a.logprobs.get(i) and b.logprobs.get(i)]
+    if lp_ids:
+        agree = np.mean([stats.majority_top1(a.logprobs[i]) == stats.majority_top1(b.logprobs[i]) for i in lp_ids])
+        jac = np.median([stats.topk_js(a.logprobs[i][0], b.logprobs[i][0])[1] for i in lp_ids])
+        comp["logprobs"] = float(0.5 * (1 - agree) + 0.5 * (1 - jac))
+    smp_ids = [i for i in _common(a, b, "smp") if a.samples.get(i) and b.samples.get(i)]
+    if smp_ids:
+        sim = stats.distribution_similarity({i: a.samples[i] for i in smp_ids}, {i: b.samples[i] for i in smp_ids})
+        if sim is not None:
+            comp["samples"] = float(1 - max(sim, 0.0))
+    beh_ids = [i for i in _common(a, b, "beh") if a.behavior.get(i) and b.behavior.get(i)]
+    if beh_ids:
+        comp["behavior"] = float(1 - np.median([stats.cosine_texts(a.behavior[i][0], b.behavior[i][0]) for i in beh_ids]))
+    if not comp:
+        return None
+    w = sum(WEIGHTS[k] for k in comp)
+    return sum(WEIGHTS[k] * v for k, v in comp.items()) / w, comp
+
+
+def identify(c: Fingerprint, library: Library, *, exclude_ids: set[str] | None = None) -> list[dict[str, Any]]:
     """Ранжирует эталоны библиотеки по расстоянию до кандидата (0 — идентичны, 1 — максимально далеки)."""
+    skip = {c.id} | (exclude_ids or set())
     out = []
     for r in library.items.values():
-        if r.id == c.id:
+        if r.id in skip:
             continue
-        comp: dict[str, float] = {}
-        tok_ids = [i for i in _common(c, r, "tok") if i in c.tokenizer_deltas and i in r.tokenizer_deltas]
-        if tok_ids:
-            comp["tokenizer"] = sum(c.tokenizer_deltas[i] != r.tokenizer_deltas[i] for i in tok_ids) / len(tok_ids)
-        lp_ids = [i for i in _common(c, r, "lp") if c.logprobs.get(i) and r.logprobs.get(i)]
-        if lp_ids:
-            agree = np.mean([stats.majority_top1(c.logprobs[i]) == stats.majority_top1(r.logprobs[i]) for i in lp_ids])
-            jac = np.median([stats.topk_js(c.logprobs[i][0], r.logprobs[i][0])[1] for i in lp_ids])
-            comp["logprobs"] = float(0.5 * (1 - agree) + 0.5 * (1 - jac))
-        smp_ids = [i for i in _common(c, r, "smp") if c.samples.get(i) and r.samples.get(i)]
-        if smp_ids:
-            sim = stats.distribution_similarity({i: c.samples[i] for i in smp_ids}, {i: r.samples[i] for i in smp_ids})
-            if sim is not None:
-                comp["samples"] = float(1 - max(sim, 0.0))
-        beh_ids = [i for i in _common(c, r, "beh") if c.behavior.get(i) and r.behavior.get(i)]
-        if beh_ids:
-            comp["behavior"] = float(1 - np.median([stats.cosine_texts(c.behavior[i][0], r.behavior[i][0]) for i in beh_ids]))
-        if not comp:
+        res = fingerprint_distance(c, r)
+        if res is None:
             continue
-        w = sum(WEIGHTS[k] for k in comp)
-        dist = sum(WEIGHTS[k] * v for k, v in comp.items()) / w
-        out.append({"reference_id": r.id, "label": r.label, "trusted": r.trusted,
+        dist, comp = res
+        out.append({"reference_id": r.id, "label": r.label, "trusted": r.trusted, "created_at": r.created_at,
                     "distance": round(dist, 4), "components": {k: round(v, 4) for k, v in comp.items()}})
     return sorted(out, key=lambda x: x["distance"])
 
