@@ -1,0 +1,38 @@
+groups:
+  - name: llmverify
+    rules:
+      # Единичный fail MMD возможен как ложное срабатывание (α=0.01) — ждём подтверждения следующим аудитом.
+      - alert: LLMModelSubstitutionSuspected
+        expr: llmverify_audit_verdict == 2
+        for: 7h
+        labels: {severity: critical}
+        annotations:
+          summary: "Подмена модели у {{ $labels.target }}"
+          description: "Аудит llmverify стабильно даёт FAIL. Смотрите /api/reports/{{ $labels.target }}."
+
+      # Расхождение токенизатора — однозначный сигнал, ждать не нужно.
+      - alert: LLMTokenizerMismatch
+        expr: llmverify_check_status{check="tokenizer"} == 2
+        labels: {severity: critical}
+        annotations:
+          summary: "Другой токенизатор у {{ $labels.target }} — другое семейство модели"
+
+      - alert: LLMHiddenSystemPrompt
+        expr: llmverify_template_overhead_delta != 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "Провайдер {{ $labels.target }} добавляет {{ $value }} скрытых токенов к запросам"
+
+      - alert: LLMProxyTokenMismatch
+        expr: rate(llmverify_proxy_token_mismatch_total[1h]) / rate(llmverify_proxy_prompt_token_delta_count[1h]) > 0.2
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "prompt_tokens провайдера расходятся с локальным токенизатором на боевом трафике"
+
+      - alert: LLMVerifyAuditsStale
+        expr: time() - llmverify_audit_last_timestamp > 3 * 6 * 3600
+        labels: {severity: warning}
+        annotations:
+          summary: "Аудиты {{ $labels.target }} давно не выполнялись"

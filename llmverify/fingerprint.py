@@ -1,0 +1,101 @@
+"""Формат отпечатка модели и библиотека эталонов."""
+from __future__ import annotations
+
+import logging
+import re
+import secrets
+from datetime import datetime, timezone
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+SCHEMA_VERSION = 1
+log = logging.getLogger(__name__)
+
+
+class EndpointInfo(BaseModel):
+    base_url: str  # уже очищен от секретов (sanitize_url)
+    model: str
+
+
+class LatencyStats(BaseModel):
+    ttft_ms: list[float] = Field(default_factory=list)
+    tps: list[float] = Field(default_factory=list)
+    total_ms: list[float] = Field(default_factory=list)
+
+
+class Fingerprint(BaseModel):
+    schema_version: int = SCHEMA_VERSION
+    id: str
+    label: str  # например "qwen2.5-coder-32b-instruct@bf16"
+    trusted: bool = False  # True — эталон, снятый с доверенного источника
+    created_at: str
+    endpoint: EndpointInfo
+    suite_name: str
+    suite_sha256: str
+    probe_hashes: dict[str, str]
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+
+    tokenizer_baseline: int | None = None
+    tokenizer_deltas: dict[str, int] = Field(default_factory=dict)
+    logprobs: dict[str, list[dict[str, float]]] = Field(default_factory=dict)
+    samples: dict[str, list[str]] = Field(default_factory=dict)
+    behavior: dict[str, list[str]] = Field(default_factory=dict)
+    latency: LatencyStats = Field(default_factory=LatencyStats)
+    errors: list[str] = Field(default_factory=list)
+
+    def save(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+        tmp.replace(p)  # атомарная запись
+        return p
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Fingerprint":
+        fp = cls.model_validate_json(Path(path).read_text(encoding="utf-8"))
+        if fp.schema_version != SCHEMA_VERSION:
+            raise ValueError(f"{path}: schema_version {fp.schema_version}, ожидается {SCHEMA_VERSION}")
+        return fp
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def new_fingerprint_id(label: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_.\-]+", "-", label).strip("-")[:60] or "fp"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{slug}-{ts}-{secrets.token_hex(3)}"
+
+
+class Library:
+    """Каталог эталонных отпечатков (*.json)."""
+
+    def __init__(self, items: dict[str, Fingerprint] | None = None):
+        self.items: dict[str, Fingerprint] = items or {}
+
+    @classmethod
+    def load_dir(cls, path: str | Path) -> "Library":
+        items: dict[str, Fingerprint] = {}
+        d = Path(path)
+        if d.is_dir():
+            for f in sorted(d.glob("*.json")):
+                try:
+                    fp = Fingerprint.load(f)
+                except Exception as e:  # битый файл не должен ронять сервис
+                    log.warning("пропускаю %s: %s", f, e)
+                    continue
+                items[fp.id] = fp
+        return cls(items)
+
+    def resolve(self, ref: str) -> Fingerprint | None:
+        """Точный id или последний доверенный отпечаток с таким label."""
+        if ref in self.items:
+            return self.items[ref]
+        cands = [fp for fp in self.items.values() if fp.label == ref and fp.trusted]
+        return max(cands, key=lambda f: f.created_at) if cands else None
+
+    def __len__(self) -> int:
+        return len(self.items)

@@ -1,0 +1,180 @@
+"""Описание набора проб (suite) и его загрузка из YAML.
+
+Каждая проба получает хеш, в который входят её текст, параметры секции и
+системный промпт. Сравнение отпечатков идёт только по пробам с совпадающим
+хешем: так не получится случайно сравнить ответы при разной температуре
+или с разным системным промптом.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+ID_PATTERN = r"^[A-Za-z0-9_.\-]+$"
+
+
+class TokProbe(BaseModel):
+    id: str = Field(pattern=ID_PATTERN)
+    text: str
+
+
+class PromptProbe(BaseModel):
+    id: str = Field(pattern=ID_PATTERN)
+    prompt: str
+
+
+def _unique(probes: list[Any]) -> list[Any]:
+    ids = [p.id for p in probes]
+    dup = {i for i in ids if ids.count(i) > 1}
+    if dup:
+        raise ValueError(f"повторяющиеся id проб: {sorted(dup)}")
+    return probes
+
+
+class TokenizerSection(BaseModel):
+    baseline: str = "a"
+    probes: list[TokProbe]
+
+    @field_validator("probes")
+    @classmethod
+    def _check_unique(cls, v: list[Any]) -> list[Any]:
+        return _unique(v)
+
+
+class LogprobSection(BaseModel):
+    top_k: int = Field(20, ge=1, le=20)
+    repeats: int = Field(3, ge=1, le=10)
+    probes: list[PromptProbe]
+
+    @field_validator("probes")
+    @classmethod
+    def _check_unique(cls, v: list[Any]) -> list[Any]:
+        return _unique(v)
+
+
+class SamplingSection(BaseModel):
+    n: int = Field(32, ge=2, le=512)
+    temperature: float = Field(1.0, gt=0.0, le=2.0)
+    top_p: float = Field(1.0, gt=0.0, le=1.0)
+    max_tokens: int = Field(24, ge=1, le=512)
+    use_n_param: bool = False  # не все провайдеры поддерживают n>1
+    probes: list[PromptProbe]
+
+    @field_validator("probes")
+    @classmethod
+    def _check_unique(cls, v: list[Any]) -> list[Any]:
+        return _unique(v)
+
+
+class BehaviorSection(BaseModel):
+    temperature: float = Field(0.0, ge=0.0, le=2.0)
+    max_tokens: int = Field(256, ge=1, le=4096)
+    probes: list[PromptProbe]
+
+    @field_validator("probes")
+    @classmethod
+    def _check_unique(cls, v: list[Any]) -> list[Any]:
+        return _unique(v)
+
+
+class LatencySection(BaseModel):
+    runs: int = Field(5, ge=1, le=50)
+    prompt: str
+    max_tokens: int = Field(200, ge=8, le=4096)
+
+
+class Suite(BaseModel):
+    name: str
+    version: int = 1
+    # Подставьте системный промпт своего агента, чтобы пробы были неотличимы от боевого трафика.
+    system_prompt: str | None = None
+    tokenizer: TokenizerSection | None = None
+    logprobs: LogprobSection | None = None
+    sampling: SamplingSection | None = None
+    behavior: BehaviorSection | None = None
+    latency: LatencySection | None = None
+
+    @model_validator(mode="after")
+    def _non_empty(self) -> "Suite":
+        if not any((self.tokenizer, self.logprobs, self.sampling, self.behavior, self.latency)):
+            raise ValueError("suite не содержит ни одной секции")
+        return self
+
+    # --- сообщения -------------------------------------------------------
+    def messages(self, content: str) -> list[dict[str, str]]:
+        msgs: list[dict[str, str]] = []
+        if self.system_prompt:
+            msgs.append({"role": "system", "content": self.system_prompt})
+        msgs.append({"role": "user", "content": content})
+        return msgs
+
+    # --- хеши ------------------------------------------------------------
+    def _hash(self, kind: str, content: str, section: dict[str, Any]) -> str:
+        payload = json.dumps(
+            {"kind": kind, "content": content, "section": section, "system": self.system_prompt},
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+    def probe_hashes(self) -> dict[str, str]:
+        """Ключ — '<kind>:<id>'. kind: base, tok, lp, smp, beh."""
+        out: dict[str, str] = {}
+        if self.tokenizer:
+            out["base:baseline"] = self._hash("base", self.tokenizer.baseline, {})
+            for p in self.tokenizer.probes:
+                out[f"tok:{p.id}"] = self._hash("tok", p.text, {})
+        if self.logprobs:
+            sec = {"top_k": self.logprobs.top_k}
+            for p in self.logprobs.probes:
+                out[f"lp:{p.id}"] = self._hash("lp", p.prompt, sec)
+        if self.sampling:
+            sec = self.sampling.model_dump(include={"temperature", "top_p", "max_tokens"})
+            for p in self.sampling.probes:
+                out[f"smp:{p.id}"] = self._hash("smp", p.prompt, sec)
+        if self.behavior:
+            sec = self.behavior.model_dump(include={"temperature", "max_tokens"})
+            for p in self.behavior.probes:
+                out[f"beh:{p.id}"] = self._hash("beh", p.prompt, sec)
+        if self.latency:
+            out["lat:latency"] = self._hash("lat", self.latency.prompt, {"max_tokens": self.latency.max_tokens})
+        return out
+
+    def sha256(self) -> str:
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+
+    # --- случайное подмножество -----------------------------------------
+    def subset(self, fraction: float, rng: random.Random, min_per_section: int = 3) -> "Suite":
+        """Случайная выборка проб: каждый аудит выглядит по-разному, что мешает
+        адаптивному провайдеру распознать проверку по фиксированному набору запросов."""
+        if fraction >= 1.0:
+            return self.model_copy(deep=True)
+
+        def pick(items: list[Any]) -> list[Any]:
+            k = min(len(items), max(min_per_section, round(len(items) * fraction)))
+            return rng.sample(items, k)
+
+        s = self.model_copy(deep=True)
+        if s.tokenizer:
+            s.tokenizer.probes = pick(s.tokenizer.probes)
+        if s.logprobs:
+            s.logprobs.probes = pick(s.logprobs.probes)
+        if s.sampling:
+            s.sampling.probes = pick(s.sampling.probes)
+        if s.behavior:
+            s.behavior.probes = pick(s.behavior.probes)
+        return s
+
+
+def load_suite(path: str | Path) -> Suite:
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return Suite.model_validate(data)
+
+
+DEFAULT_SUITE_PATH = Path(__file__).parent / "suites" / "default.yaml"

@@ -1,0 +1,40 @@
+# Конфигурация сервиса llmverify. Секреты — только через переменные окружения.
+library_dir: fingerprints        # каталог эталонов (*.json, collect --trusted)
+reports_dir: reports             # сюда пишутся отпечатки аудитов и отчёты
+admin_token_env: LLMVERIFY_ADMIN_TOKEN   # без него admin API выключен
+
+thresholds:
+  tokenizer_min_match: 1.0
+  template_overhead_warn: 0
+  logprob_top1_tolerance: 0.05
+  logprob_kl_factor: 5.0
+  logprob_kl_floor: 0.01
+  logprob_min_jaccard: 0.6
+  mmd_alpha: 0.01
+  mmd_permutations: 1000
+  behavior_min_similarity: 0.3
+  latency_tps_ratio_warn: 1.8
+
+targets:
+  - name: provider-x-qwen-coder
+    base_url: https://api.provider-x.example/v1
+    model: qwen-coder-32b
+    api_key_env: PROVIDER_X_KEY
+    reference: qwen2.5-coder-32b@bf16     # id или label доверенного эталона
+    suite: llmverify/suites/default.yaml
+    interval: 6h          # s/m/h/d
+    jitter: 0.3           # ±30%, криптостойкий ГСЧ
+    probe_fraction: 0.5   # случайное подмножество проб в каждом аудите
+    concurrency: 4
+    timeout_s: 120
+    extra_body: {}        # напр. {"chat_template_kwargs": {"enable_thinking": false}}
+
+proxy:
+  enabled: false
+  upstream_base_url: https://api.provider-x.example/v1
+  upstream_api_key_env: PROVIDER_X_KEY   # прокси сам подставляет ключ...
+  client_token_env: LLMVERIFY_CLIENT_TOKEN   # ...и тогда клиенты обязаны предъявить этот токен
+  sample_rate: 0.05
+  hf_tokenizer: Qwen/Qwen2.5-Coder-32B-Instruct   # нужен pip install transformers jinja2
+  template_overhead: 0    # калибруется по первым запросам: медиана llmverify_proxy_prompt_token_delta
+  timeout_s: 600

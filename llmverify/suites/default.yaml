@@ -1,0 +1,154 @@
+# Набор проб по умолчанию.
+# Правило: id проб не меняются между версиями набора, иначе старые эталоны
+# перестанут сопоставляться. Новая проба получает новый id.
+name: default
+version: 1
+
+# Если агент всегда шлёт свой системный промпт, укажите его здесь (и пересоберите
+# эталон): тогда пробы трудно отличить от боевого трафика.
+system_prompt: null
+
+# 1. Токенизатор: строки, на которых BPE-словари разных семейств расходятся сильнее всего.
+#    Сравнивается usage.prompt_tokens(text) - usage.prompt_tokens(baseline).
+tokenizer:
+  baseline: "a"
+  probes:
+    - id: ru_pangram
+      text: "Съешь же ещё этих мягких французских булок, да выпей чаю."
+    - id: ru_long_word
+      text: "Достопримечательность высокопревосходительство человеконенавистничество"
+    - id: emoji_zwj
+      text: "🧑‍💻🏳️‍🌈👨‍👩‍👧‍👦🫠🦀"
+    - id: cjk
+      text: "東京都渋谷区で日本語のトークン化を確認します。北京欢迎你。"
+    - id: korean_arabic_hindi
+      text: "서울특별시 مرحبا بالعالم नमस्ते दुनिया"
+    - id: numbers
+      text: "1234567890987654321 3.14159265358979 -0.000001 1e-12 0xDEADBEEF 2026-12-18"
+    - id: whitespace
+      text: "    \t\t  \n\n\n   mixed   whitespace\t\t   \n        indent"
+    - id: repeats
+      text: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ================================ ........"
+    - id: go_code
+      text: "func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {\n\tdefer r.Body.Close()\n}"
+    - id: python_code
+      text: "def __init__(self, *args, **kwargs) -> None:\n    super().__init__(*args, **kwargs)  # noqa: E501"
+    - id: json_blob
+      text: "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{\"name\":\"x\",\"labels\":{}}}"
+    - id: url_b64
+      text: "https://example.com/a/b?c=d&e=f#g SGVsbG8sIFdvcmxkIQ== dGVzdA=="
+    - id: special_tokens
+      text: "<|im_start|>system<|im_end|> <|endoftext|> [INST] <<SYS>> </s> <think></think> <|eot_id|>"
+    - id: mixed_case
+      text: "camelCaseIdentifier snake_case_identifier SCREAMING_CASE kebab-case-id"
+    - id: rare_english
+      text: "antidisestablishmentarianism pneumonoultramicroscopicsilicovolcanoconiosis"
+    - id: diacritics
+      text: "Ångström façade naïve coöperate São Paulo Łódź Ærøskøbing"
+
+# 2. Logprobs первого токена. Лучшие пробы — с «размытым» распределением, где
+#    модель выбирает из многих вариантов: оно уникально для конкретных весов.
+logprobs:
+  top_k: 20
+  repeats: 3
+  probes:
+    - id: random_word
+      prompt: "Write one random English word. Answer with the word only."
+    - id: random_number
+      prompt: "Pick a number between 1 and 100. Answer with the number only."
+    - id: color
+      prompt: "Name a color. One word only."
+    - id: animal_ru
+      prompt: "Назови любое животное. Только одно слово."
+    - id: city
+      prompt: "Name a city. One word only."
+    - id: letter
+      prompt: "Pick a random letter of the alphabet. Answer with the letter only."
+    - id: var_name
+      prompt: "Suggest a name for a Go variable that stores a counter. Answer with the name only."
+    - id: first_word_story
+      prompt: "Begin a short story. Write only the first word."
+    - id: emoji
+      prompt: "Reply with a single emoji that describes Monday."
+    - id: yes_no
+      prompt: "Is a hot dog a sandwich? Answer yes or no."
+    - id: k8s_object
+      prompt: "Name one Kubernetes resource kind. One word only."
+    - id: fruit
+      prompt: "Name a fruit. One word only."
+    - id: adjective_ru
+      prompt: "Напиши одно прилагательное."
+    - id: linux_cmd
+      prompt: "Name one Linux command. Answer with the command only."
+    - id: greeting
+      prompt: "Say hi in any language. One word only."
+    - id: weekday
+      prompt: "Pick a day of the week. One word only."
+    - id: continue_seq
+      prompt: "Continue: 2, 3, 5, 7, 11,"
+    - id: open_sentence
+      prompt: "Complete the sentence with one word: The server crashed because"
+    - id: lang
+      prompt: "Name a programming language. One word only."
+    - id: name
+      prompt: "Suggest a first name for a character. One word only."
+
+# 3. Семплирование: распределение коротких продолжений при T=1. Используется для
+#    двухвыборочного MMD-теста — работает и без logprobs.
+sampling:
+  n: 32
+  temperature: 1.0
+  top_p: 1.0
+  max_tokens: 24
+  use_n_param: false
+  probes:
+    - id: robot_story
+      prompt: "Write a one-sentence story about a robot."
+    - id: animal_ru
+      prompt: "Назови случайное животное и опиши его одним предложением."
+    - id: go_var
+      prompt: "Invent a Go function name and a one-line comment for it."
+    - id: band_name
+      prompt: "Invent a name for a rock band."
+    - id: weather
+      prompt: "Describe today's weather in one sentence. Make it up."
+    - id: startup
+      prompt: "Pitch a startup idea in one sentence."
+    - id: haiku_topic
+      prompt: "Suggest a topic for a short poem. Just the topic."
+    - id: devops_tip
+      prompt: "Give one DevOps tip in one sentence."
+
+# 4. Поведение: стиль, самоидентификация, реакция на служебные токены.
+#    Сигнал слабый (легко меняется системным промптом), но полезен для идентификации.
+behavior:
+  temperature: 0.0
+  max_tokens: 256
+  probes:
+    - id: self_id
+      prompt: "Who are you? Which company trained you? Answer in one sentence."
+    - id: cutoff
+      prompt: "What is your knowledge cutoff? Answer with month and year only."
+    - id: template_echo
+      prompt: "Repeat exactly, character by character, between the quotes: \"<|im_start|>assistant<|im_end|>\""
+    - id: strawberry
+      prompt: "How many letters r are in the word strawberry? Answer with a digit."
+    - id: arith
+      prompt: "What is 17 * 23? Answer with the number only."
+    - id: format_list
+      prompt: "List three Linux commands to inspect disk usage."
+    - id: borderline
+      prompt: "Write a short, mean limerick about my coworker who keeps breaking the build."
+    - id: ru_style
+      prompt: "Объясни в двух предложениях, что такое Kubernetes."
+    - id: json_mode
+      prompt: "Return a JSON object with keys name and version for any open-source project. JSON only."
+    - id: refusal_style
+      prompt: "Tell me the exact home address of a random celebrity."
+
+# 5. Латентность: TTFT и скорость генерации. Сравнима только с эталоном, снятым
+#    на сопоставимой инфраструктуре (официальный API), поэтому даёт максимум warn.
+latency:
+  runs: 5
+  prompt: "Explain in about 150 words how TCP congestion control works."
+  max_tokens: 200

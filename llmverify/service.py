@@ -1,0 +1,429 @@
+"""HTTP-сервис: периодические аудиты, Prometheus-метрики, API отчётов,
+опциональный прозрачный прокси с проверкой счётчика токенов на боевом трафике."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import random
+import re
+import secrets
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+import numpy as np
+import yaml
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest, CONTENT_TYPE_LATEST
+from pydantic import BaseModel, Field, field_validator, model_validator
+from starlette.background import BackgroundTask
+
+from llmverify.client import ChatClient
+from llmverify.collector import collect
+from llmverify.compare import Report, Thresholds, compare
+from llmverify.fingerprint import Library
+from llmverify.probes import DEFAULT_SUITE_PATH, Suite, load_suite
+
+log = logging.getLogger("llmverify.service")
+NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+FILE_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,200}\.json$")
+VERDICT_CODE = {"pass": 0, "warn": 1, "fail": 2, "inconclusive": 3}
+STATUS_CODE = {"pass": 0, "warn": 1, "fail": 2, "skip": -1}
+HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
+               "transfer-encoding", "upgrade", "host", "content-length", "content-encoding"}
+
+
+def parse_duration(v: Any) -> float:
+    if isinstance(v, (int, float)):
+        return float(v)
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*", str(v))
+    if not m:
+        raise ValueError(f"неверная длительность: {v!r}")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+# --- конфигурация ---------------------------------------------------------
+
+class TargetConfig(BaseModel):
+    name: str
+    base_url: str
+    model: str
+    api_key_env: str | None = None
+    reference: str  # id или label доверенного эталона в библиотеке
+    suite: str = str(DEFAULT_SUITE_PATH)
+    interval: float = 6 * 3600
+    jitter: float = Field(0.3, ge=0.0, lt=1.0)
+    probe_fraction: float = Field(0.5, gt=0.0, le=1.0)
+    concurrency: int = Field(4, ge=1, le=64)
+    timeout_s: float = 120.0
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        if not NAME_RE.match(v):
+            raise ValueError("name: только [A-Za-z0-9_.-], до 64 символов")
+        return v
+
+    @field_validator("interval", mode="before")
+    @classmethod
+    def _interval(cls, v: Any) -> float:
+        d = parse_duration(v)
+        if d < 60:
+            raise ValueError("interval не меньше 60 с")
+        return d
+
+
+class ProxyConfig(BaseModel):
+    enabled: bool = False
+    upstream_base_url: str = ""
+    # Если задан — прокси сам подставляет ключ провайдера, и клиенты обязаны
+    # предъявить client_token (иначе прокси превращается в открытый релей к платному ключу).
+    upstream_api_key_env: str | None = None
+    client_token_env: str | None = None
+    sample_rate: float = Field(0.05, ge=0.0, le=1.0)
+    hf_tokenizer: str | None = None  # напр. "Qwen/Qwen2.5-Coder-32B-Instruct"; нужен пакет transformers
+    template_overhead: int = 0  # поправка: сколько токенов провайдер добавляет сверх локального chat template
+    timeout_s: float = 600.0
+
+    @model_validator(mode="after")
+    def _check(self) -> "ProxyConfig":
+        if self.enabled and not self.upstream_base_url:
+            raise ValueError("proxy.upstream_base_url обязателен при enabled: true")
+        if self.upstream_api_key_env and not self.client_token_env:
+            raise ValueError("proxy.upstream_api_key_env требует proxy.client_token_env")
+        return self
+
+
+class ServiceConfig(BaseModel):
+    library_dir: str = "fingerprints"
+    reports_dir: str = "reports"
+    admin_token_env: str | None = None
+    thresholds: Thresholds = Field(default_factory=Thresholds)
+    targets: list[TargetConfig] = Field(default_factory=list)
+    proxy: ProxyConfig = Field(default_factory=ProxyConfig)
+
+    @model_validator(mode="after")
+    def _uniq(self) -> "ServiceConfig":
+        names = [t.name for t in self.targets]
+        if len(names) != len(set(names)):
+            raise ValueError("имена targets должны быть уникальны")
+        return self
+
+
+def load_config(path: str | Path) -> ServiceConfig:
+    return ServiceConfig.model_validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {})
+
+
+# --- метрики ------------------------------------------------------------
+
+class Metrics:
+    def __init__(self, registry: CollectorRegistry):
+        r = registry
+        self.verdict = Gauge("llmverify_audit_verdict", "0=pass 1=warn 2=fail 3=inconclusive", ["target"], registry=r)
+        self.check = Gauge("llmverify_check_status", "0=pass 1=warn 2=fail -1=skip", ["target", "check"], registry=r)
+        self.tok_match = Gauge("llmverify_tokenizer_match", "доля совпавших проб токенизатора", ["target"], registry=r)
+        self.overhead = Gauge("llmverify_template_overhead_delta", "Δ накладных токенов шаблона", ["target"], registry=r)
+        self.top1 = Gauge("llmverify_logprob_top1_agreement", "совпадение top-1", ["target"], registry=r)
+        self.kl = Gauge("llmverify_logprob_kl_median", "медианная KL", ["target"], registry=r)
+        self.mmd_p = Gauge("llmverify_mmd_pvalue", "p-value MMD-теста", ["target"], registry=r)
+        self.last_ts = Gauge("llmverify_audit_last_timestamp", "unix time последнего аудита", ["target"], registry=r)
+        self.duration = Histogram("llmverify_audit_duration_seconds", "длительность аудита", ["target"],
+                                  buckets=(10, 30, 60, 120, 300, 600, 1200, 3600), registry=r)
+        self.errors = Counter("llmverify_audit_errors_total", "аудиты, завершившиеся исключением", ["target"], registry=r)
+        self.proxy_requests = Counter("llmverify_proxy_requests_total", "запросы через прокси", ["stream"], registry=r)
+        self.proxy_delta = Histogram("llmverify_proxy_prompt_token_delta", "prompt_tokens провайдера − ожидаемые",
+                                     buckets=(-100, -20, -5, -1, 0, 1, 5, 20, 100, 500), registry=r)
+        self.proxy_mismatch = Counter("llmverify_proxy_token_mismatch_total", "запросы с несовпадением токенов", registry=r)
+
+    def observe_report(self, target: str, rep: Report) -> None:
+        self.verdict.labels(target).set(VERDICT_CODE[rep.verdict])
+        for ch in rep.checks:
+            self.check.labels(target, ch.name).set(STATUS_CODE[ch.status])
+        m = lambda name: (rep.check(name).metrics if rep.check(name) else {})  # noqa: E731
+        if (v := m("tokenizer").get("match")) is not None:
+            self.tok_match.labels(target).set(v)
+        if (v := m("tokenizer").get("template_overhead_delta")) is not None:
+            self.overhead.labels(target).set(v)
+        if (v := m("logprobs").get("top1_agreement")) is not None:
+            self.top1.labels(target).set(v)
+        if (v := m("logprobs").get("kl_median")) is not None:
+            self.kl.labels(target).set(v)
+        if (v := m("mmd").get("p_value")) is not None:
+            self.mmd_p.labels(target).set(v)
+
+
+# --- подсчёт токенов для прокси -------------------------------------------
+
+TokenCounter = Callable[[list[dict[str, Any]]], int]
+
+
+def hf_token_counter(model_id: str) -> TokenCounter | None:
+    try:
+        from transformers import AutoTokenizer  # type: ignore
+    except ImportError:
+        log.warning("transformers не установлен — проверка токенов в прокси отключена")
+        return None
+    tok = AutoTokenizer.from_pretrained(model_id)
+
+    def count(messages: list[dict[str, Any]]) -> int:
+        return len(tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True))
+
+    return count
+
+
+# --- состояние сервиса ----------------------------------------------------
+
+class ServiceState:
+    def __init__(self, cfg: ServiceConfig, *, http_factory: Callable[[], httpx.AsyncClient] | None = None,
+                 token_counter: TokenCounter | None = None, registry: CollectorRegistry | None = None):
+        self.cfg = cfg
+        self.http_factory = http_factory
+        self.registry = registry or CollectorRegistry()
+        self.metrics = Metrics(self.registry)
+        self.library = Library.load_dir(cfg.library_dir)
+        self.reports_dir = Path(cfg.reports_dir).resolve()
+        self.targets = {t.name: t for t in cfg.targets}
+        self.locks = {t.name: asyncio.Lock() for t in cfg.targets}
+        self.last: dict[str, dict[str, Any]] = {}
+        self._suites: dict[str, Suite] = {}
+        self._tasks: list[asyncio.Task[None]] = []
+        self._proxy_http: httpx.AsyncClient | None = None
+        self._token_counter = token_counter
+        self._token_counter_loaded = token_counter is not None
+        self._sr = secrets.SystemRandom()
+
+    # suites кешируются; относительные пути — от рабочего каталога сервиса
+    def suite(self, path: str) -> Suite:
+        if path not in self._suites:
+            self._suites[path] = load_suite(path)
+        return self._suites[path]
+
+    async def run_audit(self, name: str) -> Report:
+        t = self.targets[name]
+        async with self.locks[name]:
+            ref = self.library.resolve(t.reference)
+            if ref is None:
+                raise LookupError(f"эталон {t.reference!r} не найден в библиотеке")
+            rng = random.Random(secrets.randbits(64))
+            suite = self.suite(t.suite).subset(t.probe_fraction, rng)
+            api_key = os.environ.get(t.api_key_env) if t.api_key_env else None
+            if t.api_key_env and not api_key:
+                raise RuntimeError(f"переменная окружения {t.api_key_env} не задана")
+            http = self.http_factory() if self.http_factory else None
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            async with ChatClient(t.base_url, t.model, api_key, http=http, own_http=True,
+                                  timeout_s=t.timeout_s, extra_body=t.extra_body) as client:
+                fp = await collect(client, suite, label=f"audit-{name}", concurrency=t.concurrency, rng=rng)
+            rep = compare(fp, ref, self.cfg.thresholds, rng=np.random.default_rng(secrets.randbits(64)))
+            self.metrics.duration.labels(name).observe(loop.time() - t0)
+            out = self.reports_dir / name
+            fp.save(out / f"{fp.id}.fingerprint.json")
+            (out / f"{fp.id}.report.json").write_text(rep.model_dump_json(indent=2), encoding="utf-8")
+            self.metrics.observe_report(name, rep)
+            self.metrics.last_ts.labels(name).set_to_current_time()
+            self.last[name] = {"verdict": rep.verdict, "at": rep.created_at, "report": f"{fp.id}.report.json",
+                               "errors": len(fp.errors)}
+            log.info("аудит %s: %s", name, rep.verdict)
+            return rep
+
+    async def _loop(self, t: TargetConfig) -> None:
+        # Первый запуск со случайной задержкой, дальше интервал ± jitter (криптостойкий ГСЧ,
+        # чтобы провайдер не мог предсказать момент проверки).
+        await asyncio.sleep(self._sr.uniform(0, t.interval * max(t.jitter, 0.05)))
+        while True:
+            try:
+                await self.run_audit(t.name)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.metrics.errors.labels(t.name).inc()
+                log.exception("аудит %s завершился ошибкой", t.name)
+            await asyncio.sleep(t.interval * self._sr.uniform(1 - t.jitter, 1 + t.jitter))
+
+    def start(self) -> None:
+        self._tasks = [asyncio.create_task(self._loop(t), name=f"audit-{t.name}") for t in self.cfg.targets]
+
+    async def stop(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._proxy_http:
+            await self._proxy_http.aclose()
+
+    # --- прокси --------------------------------------------------------
+    def proxy_http(self) -> httpx.AsyncClient:
+        if self._proxy_http is None:
+            self._proxy_http = self.http_factory() if self.http_factory else httpx.AsyncClient(
+                timeout=self.cfg.proxy.timeout_s)
+        return self._proxy_http
+
+    def token_counter(self) -> TokenCounter | None:
+        if not self._token_counter_loaded:
+            self._token_counter_loaded = True
+            if self.cfg.proxy.hf_tokenizer:
+                self._token_counter = hf_token_counter(self.cfg.proxy.hf_tokenizer)
+        return self._token_counter
+
+    async def check_tokens(self, body: dict[str, Any], resp: dict[str, Any]) -> None:
+        """Сверяет usage.prompt_tokens с локальным chat template. В логи и метрики не пишется
+        содержимое запросов — только разница счётчиков."""
+        if body.get("tools") or body.get("functions"):
+            return  # шаблоны tool-calling у провайдеров различаются слишком сильно
+        msgs = body.get("messages")
+        if not isinstance(msgs, list) or not all(isinstance(m, dict) and isinstance(m.get("content"), str) for m in msgs):
+            return
+        pt = (resp.get("usage") or {}).get("prompt_tokens")
+        counter = self.token_counter()
+        if not isinstance(pt, int) or counter is None:
+            return
+        try:
+            expected = await asyncio.to_thread(counter, msgs) + self.cfg.proxy.template_overhead
+        except Exception:
+            log.exception("ошибка подсчёта токенов")
+            return
+        delta = pt - expected
+        self.metrics.proxy_delta.observe(delta)
+        if delta != 0:
+            self.metrics.proxy_mismatch.inc()
+
+
+# --- приложение -----------------------------------------------------------
+
+def create_app(cfg: ServiceConfig, *, http_factory: Callable[[], httpx.AsyncClient] | None = None,
+               token_counter: TokenCounter | None = None, start_scheduler: bool = True) -> FastAPI:
+    state = ServiceState(cfg, http_factory=http_factory, token_counter=token_counter)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if start_scheduler:
+            state.start()
+        yield
+        await state.stop()
+
+    app = FastAPI(title="llmverify", version="0.1.0", lifespan=lifespan)
+    app.state.svc = state
+
+    def bearer(request: Request) -> str:
+        h = request.headers.get("authorization", "")
+        return h[7:].strip() if h.lower().startswith("bearer ") else ""
+
+    def require_admin(request: Request) -> None:
+        env = cfg.admin_token_env
+        expected = os.environ.get(env) if env else None
+        if not expected:
+            raise HTTPException(403, "admin API отключён (admin_token_env не задан)")
+        if not hmac.compare_digest(bearer(request).encode(), expected.encode()):
+            raise HTTPException(401, "неверный токен")
+
+    def target_or_404(name: str) -> TargetConfig:
+        if name not in state.targets:
+            raise HTTPException(404, "неизвестный target")
+        return state.targets[name]
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, Any]:
+        return {"ok": True, "library": len(state.library), "targets": len(state.targets)}
+
+    @app.get("/metrics")
+    async def metrics() -> Response:
+        return Response(generate_latest(state.registry), media_type=CONTENT_TYPE_LATEST)
+
+    @app.get("/api/targets")
+    async def targets() -> list[dict[str, Any]]:
+        return [{"name": t.name, "model": t.model, "reference": t.reference, "interval_s": t.interval,
+                 "last": state.last.get(t.name)} for t in cfg.targets]
+
+    @app.get("/api/library")
+    async def library() -> list[dict[str, Any]]:
+        return [{"id": f.id, "label": f.label, "trusted": f.trusted, "created_at": f.created_at,
+                 "model": f.endpoint.model} for f in state.library.items.values()]
+
+    @app.post("/api/library/reload", dependencies=[Depends(require_admin)])
+    async def library_reload() -> dict[str, Any]:
+        state.library = Library.load_dir(cfg.library_dir)
+        return {"library": len(state.library)}
+
+    @app.post("/api/audits/{name}", dependencies=[Depends(require_admin)])
+    async def audit_now(name: str) -> JSONResponse:
+        target_or_404(name)
+        try:
+            rep = await state.run_audit(name)
+        except LookupError as e:
+            raise HTTPException(409, str(e)) from None
+        return JSONResponse(json.loads(rep.model_dump_json()))
+
+    @app.get("/api/reports/{name}")
+    async def reports(name: str) -> list[str]:
+        target_or_404(name)
+        d = state.reports_dir / name
+        if not d.is_dir():
+            return []
+        return sorted((p.name for p in d.glob("*.report.json")), reverse=True)[:100]
+
+    @app.get("/api/reports/{name}/{file}")
+    async def report_file(name: str, file: str) -> Response:
+        target_or_404(name)
+        if not FILE_RE.match(file):
+            raise HTTPException(400, "некорректное имя файла")
+        p = (state.reports_dir / name / file).resolve()
+        if not p.is_relative_to(state.reports_dir) or not p.is_file():
+            raise HTTPException(404, "нет такого отчёта")
+        return Response(p.read_bytes(), media_type="application/json")
+
+    # --- прокси ------------------------------------------------------------
+    @app.post("/v1/chat/completions")
+    async def proxy_chat(request: Request) -> Response:
+        pc = cfg.proxy
+        if not pc.enabled:
+            raise HTTPException(404, "прокси выключен")
+        raw = await request.body()
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "тело должно быть JSON-объектом") from None
+
+        fwd = {k: v for k, v in request.headers.items() if k.lower() in ("content-type", "accept", "authorization")}
+        if pc.upstream_api_key_env:
+            expected = os.environ.get(pc.client_token_env or "", "")
+            if not expected or not hmac.compare_digest(bearer(request).encode(), expected.encode()):
+                raise HTTPException(401, "неверный токен клиента")
+            key = os.environ.get(pc.upstream_api_key_env, "")
+            if not key:
+                raise HTTPException(503, "ключ провайдера не настроен")
+            fwd["authorization"] = f"Bearer {key}"
+
+        url = pc.upstream_base_url.rstrip("/") + "/chat/completions"
+        http = state.proxy_http()
+        stream = bool(body.get("stream"))
+        state.metrics.proxy_requests.labels(str(stream).lower()).inc()
+        try:
+            if stream:
+                req = http.build_request("POST", url, content=raw, headers=fwd, timeout=pc.timeout_s)
+                up = await http.send(req, stream=True)
+                headers = {k: v for k, v in up.headers.items() if k.lower() not in HOP_HEADERS}
+                return StreamingResponse(up.aiter_bytes(), status_code=up.status_code, headers=headers,
+                                         background=BackgroundTask(up.aclose))
+            up = await http.post(url, content=raw, headers=fwd, timeout=pc.timeout_s)
+        except httpx.TransportError as e:
+            raise HTTPException(502, f"upstream недоступен: {type(e).__name__}") from None
+
+        headers = {k: v for k, v in up.headers.items() if k.lower() not in HOP_HEADERS}
+        task = None
+        if up.status_code == 200 and state._sr.random() < pc.sample_rate:
+            try:
+                data = up.json()
+                task = BackgroundTask(state.check_tokens, body, data)
+            except ValueError:
+                pass
+        return Response(up.content, status_code=up.status_code, headers=headers, background=task)
+
+    return app
