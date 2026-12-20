@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import random
+import secrets
 from typing import Any
 
 from llmverify.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
@@ -12,6 +15,26 @@ from llmverify.probes import Suite
 
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
+
+
+def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any]) -> tuple[dict[str, str], str]:
+    """Связывает пробы с дополнительными параметрами запроса, не сохраняя их значения.
+
+    Пустой extra_body оставляет старые хеши неизменными для совместимости со
+    снимками schema_version=1. Непустой контекст обязан совпасть, иначе пробы
+    не участвуют в сравнении.
+    """
+    canonical = json.dumps(extra_body, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    context_hash = hashlib.sha256(canonical.encode()).hexdigest()
+    if not extra_body:
+        return dict(probe_hashes), context_hash
+    bound = {
+        key: hashlib.sha256(json.dumps(
+            {"probe_hash": value, "request_context": context_hash}, sort_keys=True
+        ).encode()).hexdigest()[:16]
+        for key, value in probe_hashes.items()
+    }
+    return bound, context_hash
 
 
 def parse_top_logprobs(data: dict[str, Any]) -> dict[str, float] | None:
@@ -48,8 +71,9 @@ async def collect(
     concurrency: int = 4,
     rng: random.Random | None = None,
 ) -> Fingerprint:
-    rng = rng or random.Random()
+    rng = rng or random.Random(secrets.randbits(64))
     sem = asyncio.Semaphore(max(1, concurrency))
+    probe_hashes, context_hash = bind_request_context(suite.probe_hashes(), client.extra_body)
     fp = Fingerprint(
         id=new_fingerprint_id(label),
         label=label,
@@ -58,7 +82,9 @@ async def collect(
         endpoint=EndpointInfo(base_url=sanitize_url(client.base_url), model=client.model),
         suite_name=suite.name,
         suite_sha256=suite.sha256(),
-        probe_hashes=suite.probe_hashes(),
+        probe_hashes=probe_hashes,
+        context_sha256=context_hash,
+        collection={"concurrency": max(1, concurrency)},
     )
     raw_tok: dict[str, int] = {}
 
@@ -67,9 +93,20 @@ async def collect(
             fp.errors.append(msg)
         log.debug(msg)
 
+    def observe_metadata(result: ChatResult) -> None:
+        model = result.data.get("model")
+        system_fp = result.data.get("system_fingerprint")
+        if isinstance(model, str) and model:
+            fp.observed_models[model] = fp.observed_models.get(model, 0) + 1
+        if isinstance(system_fp, str) and system_fp:
+            key = system_fp
+            fp.observed_system_fingerprints[key] = fp.observed_system_fingerprints.get(key, 0) + 1
+
     async def call(messages: list[dict[str, str]], **params: Any) -> ChatResult:
         async with sem:
-            return await client.chat(messages, **params)
+            result = await client.chat(messages, **params)
+        observe_metadata(result)
+        return result
 
     # --- проверка поддержки logprobs -----------------------------------
     lp_first: tuple[str, dict[str, float]] | None = None
@@ -89,6 +126,16 @@ async def collect(
                 err("lp: провайдер не вернул logprobs")
         except APIError as e:
             err(f"lp: запрос logprobs отклонён: {e}")
+
+    # План фиксируется после определения capabilities, но до выполнения заданий.
+    # Благодаря этому отсутствие logprobs не выглядит как потеря половины снимка,
+    # а реальные сетевые ошибки больше не исчезают вместе с пустыми пробами.
+    fp.planned_probes = {
+        "tok": len(suite.tokenizer.probes) if suite.tokenizer else 0,
+        "lp": len(suite.logprobs.probes) if suite.logprobs and fp.capabilities["logprobs"] else 0,
+        "smp": len(suite.sampling.probes) if suite.sampling else 0,
+        "beh": len(suite.behavior.probes) if suite.behavior else 0,
+    }
 
     # --- формируем задания ----------------------------------------------
     jobs: list[tuple[str, str, list[dict[str, str]], dict[str, Any]]] = []
@@ -143,6 +190,9 @@ async def collect(
             else:
                 err(f"lp:{pid}: пустые logprobs")
         elif kind == "smp":
+            if not res.choices:
+                err(f"smp:{pid}: пустой список choices")
+                return
             fp.samples.setdefault(pid, []).extend(choice_text(c) for c in res.choices)
         elif kind == "beh":
             fp.behavior.setdefault(pid, []).append(res.text)

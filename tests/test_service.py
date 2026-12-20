@@ -50,6 +50,11 @@ def test_audit_detects_substitution(env):
     assert r.json()["verdict"] == "fail"
     m = request(app, "GET", "/metrics").text
     assert 'llmverify_audit_verdict{target="prov"} 2.0' in m
+    assert 'llmverify_audit_consecutive_failures{target="prov"} 1.0' in m
+    r = request(app, "POST", "/api/audits/prov", headers={"Authorization": "Bearer adm"})
+    assert r.json()["verdict"] == "fail"
+    m = request(app, "GET", "/metrics").text
+    assert 'llmverify_audit_consecutive_failures{target="prov"} 2.0' in m
     files = request(app, "GET", "/api/reports/prov").json()
     assert files and request(app, "GET", f"/api/reports/prov/{files[0]}").status_code == 200
     assert request(app, "GET", "/api/reports/prov/..%2F..%2Fetc%2Fpasswd").status_code in (400, 404)
@@ -86,9 +91,13 @@ def test_proxy_auth_and_token_check(env):
 
 def test_proxy_stream(env):
     app = _proxy_app(env)
-    body = {"model": "alpha", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "stream": True}
+    body = {"model": "alpha-sys", "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 5, "stream": True, "stream_options": {"include_usage": True}}
     r = request(app, "POST", "/v1/chat/completions", json=body, headers={"Authorization": "Bearer cli"})
     assert r.status_code == 200 and "[DONE]" in r.text
+    m = request(app, "GET", "/metrics").text
+    assert "llmverify_proxy_prompt_token_delta_count 1.0" in m
+    assert "llmverify_proxy_token_mismatch_total 1.0" in m
 
 
 def test_proxy_requires_client_token_config():

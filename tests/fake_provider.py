@@ -4,6 +4,7 @@
   alpha      — «оригинал»
   alpha-q    — те же веса, но «квантизованные» (детерминированный сдвиг логитов)
   alpha-sys  — оригинал, но провайдер подмешивает скрытый системный промпт (+17 токенов)
+  alpha-mix  — 50% запросов alpha и 50% alpha-q с неизменным токенизатором
   beta       — другое семейство: другой токенизатор и другие веса
 """
 from __future__ import annotations
@@ -29,6 +30,7 @@ MODELS = {
     "alpha": {"family": "alpha", "seed": "alpha", "quant": 0.0, "hidden": 0},
     "alpha-q": {"family": "alpha", "seed": "alpha", "quant": 0.6, "hidden": 0},
     "alpha-sys": {"family": "alpha", "seed": "alpha", "quant": 0.0, "hidden": 17},
+    "alpha-mix": {"family": "alpha", "seed": "alpha", "quant": 0.0, "hidden": 0},
     "beta": {"family": "beta", "seed": "beta", "quant": 0.0, "hidden": 0},
 }
 OVERHEAD = {"alpha": 5, "beta": 8}
@@ -87,9 +89,13 @@ def create_fake_app(seed: int = 0) -> FastAPI:
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
         body = await req.json()
-        m = MODELS.get(body.get("model"))
+        requested_model = body.get("model")
+        m = MODELS.get(requested_model)
         if m is None:
             raise HTTPException(404, "model not found")
+        if requested_model == "alpha-mix":
+            # Тот же tokenizer и chat template, но 50% запросов уходит на «квантизацию».
+            m = MODELS["alpha-q" if live.random() < 0.5 else "alpha"]
         msgs = body["messages"]
         fam = m["family"]
         prompt = "\n".join(f"{x['role']}:{x['content']}" for x in msgs)

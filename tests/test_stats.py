@@ -6,15 +6,22 @@ from llmverify import stats
 from llmverify.client import sanitize_url
 
 
-def test_kl_identical_is_zero():
+def test_topk_js_identical_is_zero():
     p = {"a": -0.1, "b": -2.0, "c": -3.0}
-    kl, j = stats.kl_overlap(p, dict(p))
-    assert kl < 1e-9 and j == 1.0
+    js, j = stats.topk_js(p, dict(p))
+    assert js < 1e-9 and j == 1.0
 
 
-def test_kl_disjoint():
-    kl, j = stats.kl_overlap({"a": -0.1}, {"b": -0.1})
-    assert math.isinf(kl) and j == 0.0
+def test_topk_js_disjoint_is_finite_and_preserves_missing_tokens():
+    js, j = stats.topk_js({"a": -0.1}, {"b": -0.1})
+    assert math.isfinite(js) and js > 0.6
+    assert j == 0.0
+
+
+def test_topk_js_uses_other_mass():
+    # Одинаковый видимый top-1 не должен скрывать разницу массы хвоста.
+    js, _ = stats.topk_js({"a": math.log(0.5)}, {"a": math.log(0.9), "b": math.log(0.05)})
+    assert 0.0 < js < math.log(2)
 
 
 def test_mmd_same_vs_different():

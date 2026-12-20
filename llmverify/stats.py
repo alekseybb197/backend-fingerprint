@@ -1,4 +1,4 @@
-"""Статистика: KL по top-k logprobs, текстовые признаки, MMD-тест."""
+"""Статистика: JS-дивергенция top-k logprobs, текстовые признаки, MMD-тест."""
 from __future__ import annotations
 
 import math
@@ -18,25 +18,44 @@ def majority_top1(reps: list[dict[str, float]]) -> str:
     return Counter(top1(r) for r in reps).most_common(1)[0][0]
 
 
-def kl_overlap(p: dict[str, float], q: dict[str, float], eps: float = 1e-12) -> tuple[float, float]:
-    """KL(P||Q) на пересечении top-k (оба распределения перенормированы) и Jaccard множеств токенов.
+def _topk_probabilities(d: dict[str, float]) -> tuple[dict[str, float], float]:
+    """Преобразует top-k logprobs в вероятности и возвращает массу хвоста.
 
-    Только пересечение: остальная масса вероятности провайдером не отдаётся.
-    Поэтому KL всегда смотрим вместе с Jaccard: малое пересечение само по себе сигнал.
+    Отсутствующий в top-k токен не равен нулевой вероятности: известна лишь его
+    принадлежность к хвосту. Поэтому вся ненаблюдаемая масса представлена одной
+    категорией OTHER, а Jaccard по видимым токенам сохраняется отдельным сигналом.
     """
-    keys = sorted(set(p) & set(q))
-    union = set(p) | set(q)
-    jacc = len(keys) / len(union) if union else 1.0
-    if not keys:
-        return math.inf, jacc
-    lp = np.array([p[k] for k in keys], dtype=np.float64)
-    lq = np.array([q[k] for k in keys], dtype=np.float64)
-    P = np.exp(lp - lp.max())
-    P /= P.sum()
-    Q = np.exp(lq - lq.max())
-    Q /= Q.sum()
-    kl = float(np.sum(P * (np.log(P + eps) - np.log(Q + eps))))
-    return max(kl, 0.0), jacc
+    probs = {k: math.exp(v) for k, v in d.items() if math.isfinite(v)}
+    total = sum(probs.values())
+    if total > 1.0:
+        # Допускаем ошибки округления и нестрогие реализации API.
+        probs = {k: v / total for k, v in probs.items()}
+        return probs, 0.0
+    return probs, max(0.0, 1.0 - total)
+
+
+def topk_js(p: dict[str, float], q: dict[str, float]) -> tuple[float, float]:
+    """Jensen–Shannon divergence на объединении top-k и Jaccard видимых токенов.
+
+    В отличие от KL на пересечении, токены, присутствующие только в одном top-k,
+    не выбрасываются. JS симметрична и ограничена ln(2), поэтому неполные top-k
+    не приводят к бесконечным значениям. Это приближение полного распределения,
+    а не восстановление неизвестных вероятностей хвоста.
+    """
+    pp, p_other = _topk_probabilities(p)
+    qp, q_other = _topk_probabilities(q)
+    union = set(pp) | set(qp)
+    jacc = len(set(pp) & set(qp)) / len(union) if union else 1.0
+    keys = sorted(union)
+    P = np.array([pp.get(k, 0.0) for k in keys] + [p_other], dtype=np.float64)
+    Q = np.array([qp.get(k, 0.0) for k in keys] + [q_other], dtype=np.float64)
+    M = (P + Q) / 2.0
+
+    def kl_part(a: np.ndarray) -> float:
+        mask = a > 0
+        return float(np.sum(a[mask] * (np.log(a[mask]) - np.log(M[mask]))))
+
+    return max(0.0, 0.5 * kl_part(P) + 0.5 * kl_part(Q)), jacc
 
 
 def char_ngrams(text: str, n: int = 3) -> Counter[str]:

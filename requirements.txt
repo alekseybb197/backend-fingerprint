@@ -19,7 +19,7 @@ pydantic_core==2.50.5
 Pygments==2.21.0
 pytest==9.2.0
 PyYAML==6.0.5
-starlette==1.11.0
+starlette==1.10.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 uvicorn==0.58.0

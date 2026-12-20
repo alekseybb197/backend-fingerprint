@@ -1,21 +1,21 @@
 groups:
   - name: llmverify
     rules:
-      # Единичный fail MMD возможен как ложное срабатывание (α=0.01) — ждём подтверждения следующим аудитом.
+      # Счётчик увеличивается только после нового завершённого FAIL. Удержание старого
+      # gauge между аудитами само по себе алерт не усиливает.
       - alert: LLMModelSubstitutionSuspected
-        expr: llmverify_audit_verdict == 2
-        for: 7h
+        expr: llmverify_audit_consecutive_failures >= 2
         labels: {severity: critical}
         annotations:
-          summary: "Подмена модели у {{ $labels.target }}"
-          description: "Аудит llmverify стабильно даёт FAIL. Смотрите /api/reports/{{ $labels.target }}."
+          summary: "Повторное несоответствие модели у {{ $labels.target }}"
+          description: "Два завершённых аудита подряд дали FAIL. Смотрите /api/reports/{{ $labels.target }}."
 
-      # Расхождение токенизатора — однозначный сигнал, ждать не нужно.
+      # usage контролируется провайдером: это сигнал расследования, не доказательство.
       - alert: LLMTokenizerMismatch
         expr: llmverify_check_status{check="tokenizer"} == 2
-        labels: {severity: critical}
+        labels: {severity: warning}
         annotations:
-          summary: "Другой токенизатор у {{ $labels.target }} — другое семейство модели"
+          summary: "usage несовместим с эталонным токенизатором у {{ $labels.target }}"
 
       - alert: LLMHiddenSystemPrompt
         expr: llmverify_template_overhead_delta != 0
@@ -32,7 +32,7 @@ groups:
           summary: "prompt_tokens провайдера расходятся с локальным токенизатором на боевом трафике"
 
       - alert: LLMVerifyAuditsStale
-        expr: time() - llmverify_audit_last_timestamp > 3 * 6 * 3600
+        expr: time() - llmverify_audit_last_timestamp > 3 * llmverify_audit_interval_seconds
         labels: {severity: warning}
         annotations:
           summary: "Аудиты {{ $labels.target }} давно не выполнялись"

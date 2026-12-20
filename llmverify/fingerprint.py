@@ -6,10 +6,12 @@ import re
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = {1, 2}
 log = logging.getLogger(__name__)
 
 
@@ -35,6 +37,14 @@ class Fingerprint(BaseModel):
     suite_sha256: str
     probe_hashes: dict[str, str]
     capabilities: dict[str, bool] = Field(default_factory=dict)
+    # Контекст влияет на ответы, но сам (включая возможные секреты) не сохраняется.
+    context_sha256: str = ""
+    collection: dict[str, Any] = Field(default_factory=dict)
+    # Сколько уникальных проб планировалось собрать в этом снимке после subset.
+    planned_probes: dict[str, int] = Field(default_factory=dict)
+    # Недоверенные метаданные endpoint: полезны для диагностики, не для доказательства.
+    observed_models: dict[str, int] = Field(default_factory=dict)
+    observed_system_fingerprints: dict[str, int] = Field(default_factory=dict)
 
     tokenizer_baseline: int | None = None
     tokenizer_deltas: dict[str, int] = Field(default_factory=dict)
@@ -55,8 +65,10 @@ class Fingerprint(BaseModel):
     @classmethod
     def load(cls, path: str | Path) -> "Fingerprint":
         fp = cls.model_validate_json(Path(path).read_text(encoding="utf-8"))
-        if fp.schema_version != SCHEMA_VERSION:
-            raise ValueError(f"{path}: schema_version {fp.schema_version}, ожидается {SCHEMA_VERSION}")
+        if fp.schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+            raise ValueError(
+                f"{path}: schema_version {fp.schema_version}, поддерживаются {sorted(SUPPORTED_SCHEMA_VERSIONS)}"
+            )
         return fp
 
 

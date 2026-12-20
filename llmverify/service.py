@@ -12,7 +12,7 @@ import re
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 
 import httpx
 import numpy as np
@@ -130,9 +130,14 @@ class Metrics:
         self.tok_match = Gauge("llmverify_tokenizer_match", "доля совпавших проб токенизатора", ["target"], registry=r)
         self.overhead = Gauge("llmverify_template_overhead_delta", "Δ накладных токенов шаблона", ["target"], registry=r)
         self.top1 = Gauge("llmverify_logprob_top1_agreement", "совпадение top-1", ["target"], registry=r)
-        self.kl = Gauge("llmverify_logprob_kl_median", "медианная KL", ["target"], registry=r)
+        self.js = Gauge("llmverify_logprob_js_median", "медианная Jensen–Shannon divergence", ["target"], registry=r)
         self.mmd_p = Gauge("llmverify_mmd_pvalue", "p-value MMD-теста", ["target"], registry=r)
-        self.last_ts = Gauge("llmverify_audit_last_timestamp", "unix time последнего аудита", ["target"], registry=r)
+        self.last_ts = Gauge("llmverify_audit_last_timestamp", "unix time последнего завершённого аудита", ["target"], registry=r)
+        self.last_attempt = Gauge("llmverify_audit_last_attempt_timestamp", "unix time последней попытки аудита", ["target"], registry=r)
+        self.interval = Gauge("llmverify_audit_interval_seconds", "настроенный базовый интервал аудита", ["target"], registry=r)
+        self.consecutive_failures = Gauge(
+            "llmverify_audit_consecutive_failures", "число подряд идущих завершённых аудитов FAIL", ["target"], registry=r
+        )
         self.duration = Histogram("llmverify_audit_duration_seconds", "длительность аудита", ["target"],
                                   buckets=(10, 30, 60, 120, 300, 600, 1200, 3600), registry=r)
         self.errors = Counter("llmverify_audit_errors_total", "аудиты, завершившиеся исключением", ["target"], registry=r)
@@ -141,8 +146,9 @@ class Metrics:
                                      buckets=(-100, -20, -5, -1, 0, 1, 5, 20, 100, 500), registry=r)
         self.proxy_mismatch = Counter("llmverify_proxy_token_mismatch_total", "запросы с несовпадением токенов", registry=r)
 
-    def observe_report(self, target: str, rep: Report) -> None:
+    def observe_report(self, target: str, rep: Report, consecutive_failures: int) -> None:
         self.verdict.labels(target).set(VERDICT_CODE[rep.verdict])
+        self.consecutive_failures.labels(target).set(consecutive_failures)
         for ch in rep.checks:
             self.check.labels(target, ch.name).set(STATUS_CODE[ch.status])
         m = lambda name: (rep.check(name).metrics if rep.check(name) else {})  # noqa: E731
@@ -152,8 +158,8 @@ class Metrics:
             self.overhead.labels(target).set(v)
         if (v := m("logprobs").get("top1_agreement")) is not None:
             self.top1.labels(target).set(v)
-        if (v := m("logprobs").get("kl_median")) is not None:
-            self.kl.labels(target).set(v)
+        if (v := m("logprobs").get("js_median")) is not None:
+            self.js.labels(target).set(v)
         if (v := m("mmd").get("p_value")) is not None:
             self.mmd_p.labels(target).set(v)
 
@@ -161,6 +167,45 @@ class Metrics:
 # --- подсчёт токенов для прокси -------------------------------------------
 
 TokenCounter = Callable[[list[dict[str, Any]]], int]
+
+
+class SSEUsageExtractor:
+    """Извлекает только usage из SSE, не накапливая содержимое ответа."""
+
+    MAX_BUFFER = 2 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self.buffer = b""
+        self.usage: dict[str, Any] | None = None
+        self.disabled = False
+
+    def feed(self, chunk: bytes) -> None:
+        if self.disabled:
+            return
+        self.buffer += chunk
+        while match := re.search(rb"\r?\n\r?\n", self.buffer):
+            event = self.buffer[:match.start()]
+            self.buffer = self.buffer[match.end():]
+            self._parse_event(event)
+        if len(self.buffer) > self.MAX_BUFFER:
+            # Слишком большой SSE event: проверку пропускаем, проксирование не ломаем.
+            self.disabled = True
+            self.buffer = b""
+
+    def _parse_event(self, event: bytes) -> None:
+        data = [line[5:].lstrip() for line in event.splitlines() if line.startswith(b"data:")]
+        if not data:
+            return
+        payload = b"\n".join(data)
+        if payload == b"[DONE]":
+            return
+        try:
+            obj = json.loads(payload)
+        except (UnicodeDecodeError, ValueError):
+            return
+        usage = obj.get("usage") if isinstance(obj, dict) else None
+        if isinstance(usage, dict):
+            self.usage = usage
 
 
 def hf_token_counter(model_id: str) -> TokenCounter | None:
@@ -189,8 +234,11 @@ class ServiceState:
         self.library = Library.load_dir(cfg.library_dir)
         self.reports_dir = Path(cfg.reports_dir).resolve()
         self.targets = {t.name: t for t in cfg.targets}
+        for t in cfg.targets:
+            self.metrics.interval.labels(t.name).set(t.interval)
         self.locks = {t.name: asyncio.Lock() for t in cfg.targets}
         self.last: dict[str, dict[str, Any]] = {}
+        self._consecutive_failures = {t.name: 0 for t in cfg.targets}
         self._suites: dict[str, Suite] = {}
         self._tasks: list[asyncio.Task[None]] = []
         self._proxy_http: httpx.AsyncClient | None = None
@@ -207,9 +255,12 @@ class ServiceState:
     async def run_audit(self, name: str) -> Report:
         t = self.targets[name]
         async with self.locks[name]:
+            self.metrics.last_attempt.labels(name).set_to_current_time()
             ref = self.library.resolve(t.reference)
             if ref is None:
                 raise LookupError(f"эталон {t.reference!r} не найден в библиотеке")
+            if not ref.trusted:
+                raise LookupError(f"эталон {ref.id!r} не помечен как trusted")
             rng = random.Random(secrets.randbits(64))
             suite = self.suite(t.suite).subset(t.probe_fraction, rng)
             api_key = os.environ.get(t.api_key_env) if t.api_key_env else None
@@ -225,11 +276,17 @@ class ServiceState:
             self.metrics.duration.labels(name).observe(loop.time() - t0)
             out = self.reports_dir / name
             fp.save(out / f"{fp.id}.fingerprint.json")
-            (out / f"{fp.id}.report.json").write_text(rep.model_dump_json(indent=2), encoding="utf-8")
-            self.metrics.observe_report(name, rep)
+            report_path = out / f"{fp.id}.report.json"
+            report_tmp = report_path.with_suffix(report_path.suffix + ".tmp")
+            report_tmp.write_text(rep.model_dump_json(indent=2), encoding="utf-8")
+            report_tmp.replace(report_path)
+            self._consecutive_failures[name] = (
+                self._consecutive_failures[name] + 1 if rep.verdict == "fail" else 0
+            )
+            self.metrics.observe_report(name, rep, self._consecutive_failures[name])
             self.metrics.last_ts.labels(name).set_to_current_time()
             self.last[name] = {"verdict": rep.verdict, "at": rep.created_at, "report": f"{fp.id}.report.json",
-                               "errors": len(fp.errors)}
+                               "errors": len(fp.errors), "consecutive_failures": self._consecutive_failures[name]}
             log.info("аудит %s: %s", name, rep.verdict)
             return rep
 
@@ -280,10 +337,10 @@ class ServiceState:
         if not isinstance(msgs, list) or not all(isinstance(m, dict) and isinstance(m.get("content"), str) for m in msgs):
             return
         pt = (resp.get("usage") or {}).get("prompt_tokens")
-        counter = self.token_counter()
-        if not isinstance(pt, int) or counter is None:
-            return
         try:
+            counter = self.token_counter()
+            if not isinstance(pt, int) or counter is None:
+                return
             expected = await asyncio.to_thread(counter, msgs) + self.cfg.proxy.template_overhead
         except Exception:
             log.exception("ошибка подсчёта токенов")
@@ -307,7 +364,7 @@ def create_app(cfg: ServiceConfig, *, http_factory: Callable[[], httpx.AsyncClie
         yield
         await state.stop()
 
-    app = FastAPI(title="llmverify", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="llmverify", version="0.2.0", lifespan=lifespan)
     app.state.svc = state
 
     def bearer(request: Request) -> str:
@@ -378,6 +435,21 @@ def create_app(cfg: ServiceConfig, *, http_factory: Callable[[], httpx.AsyncClie
         return Response(p.read_bytes(), media_type="application/json")
 
     # --- прокси ------------------------------------------------------------
+    async def relay_stream(up: httpx.Response, body: dict[str, Any],
+                           extractor: SSEUsageExtractor | None) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in up.aiter_bytes():
+                if extractor is not None:
+                    extractor.feed(chunk)
+                yield chunk
+        finally:
+            await up.aclose()
+            if extractor is not None and extractor.usage is not None:
+                try:
+                    await state.check_tokens(body, {"usage": extractor.usage})
+                except Exception:
+                    log.exception("ошибка проверки usage в streaming-ответе")
+
     @app.post("/v1/chat/completions")
     async def proxy_chat(request: Request) -> Response:
         pc = cfg.proxy
@@ -410,8 +482,10 @@ def create_app(cfg: ServiceConfig, *, http_factory: Callable[[], httpx.AsyncClie
                 req = http.build_request("POST", url, content=raw, headers=fwd, timeout=pc.timeout_s)
                 up = await http.send(req, stream=True)
                 headers = {k: v for k, v in up.headers.items() if k.lower() not in HOP_HEADERS}
-                return StreamingResponse(up.aiter_bytes(), status_code=up.status_code, headers=headers,
-                                         background=BackgroundTask(up.aclose))
+                extractor = (
+                    SSEUsageExtractor() if up.status_code == 200 and state._sr.random() < pc.sample_rate else None
+                )
+                return StreamingResponse(relay_stream(up, body, extractor), status_code=up.status_code, headers=headers)
             up = await http.post(url, content=raw, headers=fwd, timeout=pc.timeout_s)
         except httpx.TransportError as e:
             raise HTTPException(502, f"upstream недоступен: {type(e).__name__}") from None

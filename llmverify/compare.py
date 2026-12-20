@@ -19,13 +19,18 @@ HARD_CHECKS = ("tokenizer", "logprobs", "mmd")
 
 class Thresholds(BaseModel):
     tokenizer_min_match: float = 1.0
+    tokenizer_min_probes: int = Field(5, ge=1)
     template_overhead_warn: int = 0  # |Δ baseline| больше этого — warn
     logprob_top1_tolerance: float = 0.05
-    logprob_kl_factor: float = 5.0
-    logprob_kl_floor: float = 0.01
+    logprob_js_factor: float = 5.0
+    logprob_js_floor: float = 0.02
     logprob_min_jaccard: float = 0.6
+    logprob_min_probes: int = Field(5, ge=1)
     mmd_alpha: float = 0.01
     mmd_permutations: int = Field(1000, ge=99)
+    mmd_min_groups: int = Field(2, ge=1)
+    mmd_min_samples: int = Field(8, ge=2)
+    min_probe_coverage: float = Field(0.8, gt=0.0, le=1.0)
     behavior_min_similarity: float = 0.3
     latency_tps_ratio_warn: float = 1.8
 
@@ -64,16 +69,38 @@ def _r(x: float, nd: int = 4) -> float | None:
     return None if x is None or (isinstance(x, float) and not math.isfinite(x)) else round(x, nd)
 
 
+def _coverage(fp: Fingerprint, kind: str, common: int) -> float | None:
+    planned = fp.planned_probes.get(kind, 0)
+    return min(common / planned, 1.0) if planned else None
+
+
+def _not_enough(name: str, count: int, coverage: float | None, th: Thresholds, minimum: int) -> CheckResult | None:
+    if count < minimum:
+        return CheckResult(name=name, status="skip", detail=f"мало общих проб: {count} < {minimum}")
+    if coverage is not None and coverage < th.min_probe_coverage:
+        return CheckResult(
+            name=name, status="skip",
+            detail=f"неполный снимок кандидата: покрытие {coverage:.0%} < {th.min_probe_coverage:.0%}",
+            metrics={"probes": count, "coverage": _r(coverage)},
+        )
+    return None
+
+
 # --- отдельные проверки -------------------------------------------------
 
 def check_tokenizer(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult:
     ids = [i for i in _common(c, r, "tok") if i in c.tokenizer_deltas and i in r.tokenizer_deltas]
     if not ids:
         return CheckResult(name="tokenizer", status="skip", detail="нет общих проб токенизатора")
+    coverage = _coverage(c, "tok", len(ids))
+    if insufficient := _not_enough("tokenizer", len(ids), coverage, th, th.tokenizer_min_probes):
+        return insufficient
     mism = [{"probe": i, "candidate": c.tokenizer_deltas[i], "reference": r.tokenizer_deltas[i]}
             for i in ids if c.tokenizer_deltas[i] != r.tokenizer_deltas[i]]
     match = 1 - len(mism) / len(ids)
-    metrics: dict[str, Any] = {"match": _r(match), "probes": len(ids), "mismatches": mism[:10]}
+    metrics: dict[str, Any] = {
+        "match": _r(match), "probes": len(ids), "coverage": _r(coverage), "mismatches": mism[:10]
+    }
     overhead = None
     if (c.probe_hashes.get("base:baseline") == r.probe_hashes.get("base:baseline")
             and c.tokenizer_baseline is not None and r.tokenizer_baseline is not None):
@@ -81,12 +108,13 @@ def check_tokenizer(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResu
         metrics["template_overhead_delta"] = overhead
     if match < th.tokenizer_min_match:
         return CheckResult(name="tokenizer", status="fail", metrics=metrics,
-                           detail=f"токенизатор не совпадает: {len(mism)}/{len(ids)} проб расходятся — другое семейство моделей")
+                           detail=f"usage несовместим с эталонным токенизатором: {len(mism)}/{len(ids)} проб расходятся")
     if overhead is not None and abs(overhead) > th.template_overhead_warn:
         return CheckResult(name="tokenizer", status="warn", metrics=metrics,
-                           detail=f"токенизатор совпадает, но накладные расходы шаблона отличаются на {overhead} ток. "
+                           detail=f"usage согласован с токенизатором, но накладные расходы шаблона отличаются на {overhead} ток. "
                                   "— скрытый системный промпт провайдера или другой chat template")
-    return CheckResult(name="tokenizer", status="pass", metrics=metrics, detail="токенизатор совпадает")
+    return CheckResult(name="tokenizer", status="pass", metrics=metrics,
+                       detail="usage согласован с эталонным токенизатором (не является доказательством)")
 
 
 def check_logprobs(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult:
@@ -99,64 +127,82 @@ def check_logprobs(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResul
     ids = [i for i in _common(c, r, "lp") if c.logprobs.get(i) and r.logprobs.get(i)]
     if not ids:
         return CheckResult(name="logprobs", status="skip", detail="нет общих проб logprobs")
+    coverage = _coverage(c, "lp", len(ids))
+    if insufficient := _not_enough("logprobs", len(ids), coverage, th, th.logprob_min_probes):
+        return insufficient
 
-    # Шумовой пол эталона: насколько он расходится сам с собой между повторами.
-    noise_kls: list[float] = []
+    # Внутриснимочный шум эталона. Для межснимочного drift нужны отдельные
+    # доверенные снимки; повторы одного collect его не измеряют.
+    noise_js: list[float] = []
     self_top1: list[bool] = []
     for i in ids:
         reps = r.logprobs[i]
         if len(reps) >= 2:
-            noise_kls.extend(stats.kl_overlap(a, b)[0] for a, b in combinations(reps, 2))
+            noise_js.extend(stats.topk_js(a, b)[0] for a, b in combinations(reps, 2))
             self_top1.append(len({stats.top1(x) for x in reps}) == 1)
-    finite_noise = [k for k in noise_kls if math.isfinite(k)]
-    noise_kl = median(finite_noise) if finite_noise else 0.0
+    noise = float(np.quantile(noise_js, 0.9)) if noise_js else 0.0
     ref_self_top1 = float(np.mean(self_top1)) if self_top1 else 1.0
 
-    per_kl, per_j, agree = [], [], []
+    per_js, per_j, agree = [], [], []
     for i in ids:
-        pairs = [stats.kl_overlap(rr, cc) for rr in r.logprobs[i] for cc in c.logprobs[i]]
-        per_kl.append(float(np.median([p[0] for p in pairs])))
+        pairs = [stats.topk_js(rr, cc) for rr in r.logprobs[i] for cc in c.logprobs[i]]
+        per_js.append(float(np.median([p[0] for p in pairs])))
         per_j.append(float(np.median([p[1] for p in pairs])))
         agree.append(stats.majority_top1(c.logprobs[i]) == stats.majority_top1(r.logprobs[i]))
-    kl_med = float(np.median(per_kl))
+    js_med = float(np.median(per_js))
+    js_q90 = float(np.quantile(per_js, 0.9))
     j_med = float(np.median(per_j))
     top1 = float(np.mean(agree))
-    kl_limit = max(noise_kl * th.logprob_kl_factor, th.logprob_kl_floor)
+    js_limit = max(noise * th.logprob_js_factor, th.logprob_js_floor)
 
     metrics = {
-        "probes": len(ids), "top1_agreement": _r(top1), "reference_self_top1": _r(ref_self_top1),
-        "kl_median": _r(kl_med, 6), "kl_limit": _r(kl_limit, 6), "noise_kl": _r(noise_kl, 6),
+        "probes": len(ids), "coverage": _r(coverage), "top1_agreement": _r(top1),
+        "reference_self_top1": _r(ref_self_top1), "js_median": _r(js_med, 6),
+        "js_q90": _r(js_q90, 6), "js_limit": _r(js_limit, 6), "noise_js_q90": _r(noise, 6),
         "jaccard_median": _r(j_med),
-        "worst_probes": [i for _, i in sorted(zip(per_kl, ids), reverse=True)[:5]],
+        "worst_probes": [i for _, i in sorted(zip(per_js, ids), reverse=True)[:5]],
     }
     problems = []
-    if top1 < ref_self_top1 - th.logprob_top1_tolerance:
-        problems.append(f"top-1 совпадает в {top1:.0%} проб (у эталона с самим собой {ref_self_top1:.0%})")
-    if kl_med > kl_limit:
-        problems.append(f"медианная KL {kl_med:.4g} > порога {kl_limit:.4g}")
+    if js_med > js_limit:
+        problems.append(f"медианная JS {js_med:.4g} > порога {js_limit:.4g}")
+    if js_q90 > js_limit:
+        problems.append(f"90-й процентиль JS {js_q90:.4g} > порога {js_limit:.4g}")
     if j_med < th.logprob_min_jaccard:
         problems.append(f"пересечение top-k токенов {j_med:.2f} < {th.logprob_min_jaccard}")
     if problems:
+        if top1 < ref_self_top1 - th.logprob_top1_tolerance:
+            problems.append(f"top-1 также изменился: совпадение {top1:.0%}")
         return CheckResult(name="logprobs", status="fail", metrics=metrics,
                            detail="; ".join(problems) + " — другие веса, квантизация или другой файнтюн")
-    return CheckResult(name="logprobs", status="pass", metrics=metrics,
-                       detail="распределения logprobs в пределах шума эталона")
+    # На почти равных логитах top-1 может переключаться при ничтожном изменении
+    # распределения. Сам по себе такой argmax-flip не является жёстким доказательством.
+    detail = "распределения logprobs в пределах внутриснимочного шума эталона"
+    if top1 < ref_self_top1 - th.logprob_top1_tolerance:
+        detail += f"; top-1 нестабилен на near-ties (совпадение {top1:.0%}), но JS остаётся в норме"
+    return CheckResult(name="logprobs", status="pass", metrics=metrics, detail=detail)
 
 
 def check_mmd(c: Fingerprint, r: Fingerprint, th: Thresholds, rng: np.random.Generator) -> CheckResult:
-    ids = [i for i in _common(c, r, "smp") if c.samples.get(i) and r.samples.get(i)]
+    ids = [
+        i for i in _common(c, r, "smp")
+        if len(c.samples.get(i, [])) >= th.mmd_min_samples and len(r.samples.get(i, [])) >= th.mmd_min_samples
+    ]
     if not ids:
-        return CheckResult(name="mmd", status="skip", detail="нет общих проб семплирования")
+        return CheckResult(name="mmd", status="skip", detail="нет общих проб с достаточным числом семплов")
+    coverage = _coverage(c, "smp", len(ids))
+    if insufficient := _not_enough("mmd", len(ids), coverage, th, th.mmd_min_groups):
+        return insufficient
     res = stats.mmd_test({i: c.samples[i] for i in ids}, {i: r.samples[i] for i in ids},
                          n_perm=th.mmd_permutations, rng=rng)
     if res is None:
         return CheckResult(name="mmd", status="skip", detail="недостаточно семплов")
     metrics = {k: _r(v, 6) for k, v in res.items()}
+    metrics["coverage"] = _r(coverage)
     if res["p_value"] < th.mmd_alpha:
         return CheckResult(name="mmd", status="fail", metrics=metrics,
                            detail=f"распределения ответов различаются (p={res['p_value']:.4g} < α={th.mmd_alpha})")
     return CheckResult(name="mmd", status="pass", metrics=metrics,
-                       detail=f"отличие не обнаружено (p={res['p_value']:.3g})")
+                       detail=f"отличие не обнаружено (p={res['p_value']:.3g}); это не доказательство равенства")
 
 
 def check_behavior(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult:
@@ -188,6 +234,46 @@ def check_latency(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult
     return CheckResult(name="latency", status="pass", metrics=metrics, detail=f"скорость {ratio:.2f}× от эталона")
 
 
+def check_collection(c: Fingerprint, th: Thresholds) -> CheckResult:
+    """Отделяет реальное сходство от сходства на случайно уцелевших запросах."""
+    actual = {"tok": len(c.tokenizer_deltas), "lp": len(c.logprobs),
+              "smp": len(c.samples), "beh": len(c.behavior)}
+    planned = {k: v for k, v in c.planned_probes.items() if v > 0}
+    if not planned:
+        return CheckResult(name="collection", status="skip",
+                           detail="план сбора не сохранён (снимок schema_version=1)")
+    per_kind = {
+        k: min(actual.get(k, 0) / planned_count, 1.0) for k, planned_count in planned.items()
+    }
+    total = sum(planned.values())
+    complete = sum(min(actual.get(k, 0), planned[k]) for k in planned)
+    coverage = complete / total
+    metrics = {"coverage": _r(coverage), "per_kind": {k: _r(v) for k, v in per_kind.items()},
+               "errors": len(c.errors)}
+    if coverage < th.min_probe_coverage or c.errors:
+        return CheckResult(name="collection", status="warn", metrics=metrics,
+                           detail=f"снимок собран с {len(c.errors)} ошибками; полнота {coverage:.0%}")
+    return CheckResult(name="collection", status="pass", metrics=metrics,
+                       detail=f"полнота снимка {coverage:.0%}")
+
+
+def check_endpoint_metadata(c: Fingerprint, r: Fingerprint) -> CheckResult:
+    """Диагностика недоверенных полей ответа; на подмену сама по себе не указывает."""
+    model_changed = bool(c.observed_models and r.observed_models and c.observed_models != r.observed_models)
+    sf_changed = bool(c.observed_system_fingerprints and r.observed_system_fingerprints
+                      and c.observed_system_fingerprints != r.observed_system_fingerprints)
+    metrics = {"candidate_models": c.observed_models, "reference_models": r.observed_models,
+               "candidate_system_fingerprints": c.observed_system_fingerprints,
+               "reference_system_fingerprints": r.observed_system_fingerprints}
+    if model_changed or sf_changed:
+        return CheckResult(name="endpoint_metadata", status="warn", metrics=metrics,
+                           detail="изменились model/system_fingerprint; поля недоверенные, но полезны для расследования drift")
+    if c.observed_models or c.observed_system_fingerprints:
+        return CheckResult(name="endpoint_metadata", status="pass", metrics=metrics,
+                           detail="доступные метаданные endpoint не изменились")
+    return CheckResult(name="endpoint_metadata", status="skip", detail="endpoint не возвращает диагностические метаданные")
+
+
 # --- итог ---------------------------------------------------------------
 
 def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
@@ -195,24 +281,34 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
     th = th or Thresholds()
     rng = rng or np.random.default_rng()
     checks = [
+        check_collection(c, th),
         check_tokenizer(c, r, th),
         check_logprobs(c, r, th),
         check_mmd(c, r, th, rng),
         check_behavior(c, r, th),
         check_latency(c, r, th),
+        check_endpoint_metadata(c, r),
     ]
     warnings: list[str] = []
     if not r.trusted:
         warnings.append("эталон не помечен как trusted")
     if c.errors:
         warnings.append(f"у кандидата {len(c.errors)} ошибок при сборе (см. отпечаток)")
+    if r.errors:
+        warnings.append(f"у эталона {len(r.errors)} ошибок при сборе (см. отпечаток)")
     if c.suite_name != r.suite_name:
         warnings.append(f"разные наборы проб: {c.suite_name} vs {r.suite_name}")
+    if c.context_sha256 and r.context_sha256 and c.context_sha256 != r.context_sha256:
+        warnings.append("разный request context: extra_body и связанные параметры не совпадают")
+    if c.schema_version == 1 or r.schema_version == 1:
+        warnings.append("снимок schema_version=1 не содержит полного контекста и плана сбора")
 
     hard = [x for x in checks if x.name in HARD_CHECKS]
     verdict: Verdict
-    if any(x.status == "fail" for x in checks):
+    if any(x.status == "fail" for x in hard):
         verdict = "fail"
+    elif not r.trusted:
+        verdict = "inconclusive"
     elif not any(x.status == "pass" for x in hard):
         verdict = "inconclusive"
     elif any(x.status == "warn" for x in checks):
@@ -242,7 +338,7 @@ def identify(c: Fingerprint, library: Library) -> list[dict[str, Any]]:
         lp_ids = [i for i in _common(c, r, "lp") if c.logprobs.get(i) and r.logprobs.get(i)]
         if lp_ids:
             agree = np.mean([stats.majority_top1(c.logprobs[i]) == stats.majority_top1(r.logprobs[i]) for i in lp_ids])
-            jac = np.median([stats.kl_overlap(c.logprobs[i][0], r.logprobs[i][0])[1] for i in lp_ids])
+            jac = np.median([stats.topk_js(c.logprobs[i][0], r.logprobs[i][0])[1] for i in lp_ids])
             comp["logprobs"] = float(0.5 * (1 - agree) + 0.5 * (1 - jac))
         smp_ids = [i for i in _common(c, r, "smp") if c.samples.get(i) and r.samples.get(i)]
         if smp_ids:
