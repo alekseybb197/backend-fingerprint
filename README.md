@@ -33,7 +33,8 @@
 | **latency** | TTFT и tokens/s (стрим) | модель сильно меньше заявленной | легко; сравнимо только при похожей инфраструктуре |
 
 Жёсткие проверки (дают `fail`): `tokenizer`, `logprobs`, `mmd`. Мягкие (максимум `warn`): `behavior`, `latency`,
-`collection`, метаданные endpoint и расхождение template overhead. Для жёстких проверок требуется минимальное
+`collection`, метаданные endpoint (несколько разных `model`/`system_fingerprint` в одном снимке — признак
+маршрутизации; сравнение имён с эталоном — только для того же endpoint) и расхождение template overhead. Для жёстких проверок требуется минимальное
 число общих проб и покрытие плана сбора; неполный снимок не должен превращаться в уверенный `pass`.
 Недоверенный эталон даёт `inconclusive`, а сервис отклоняет такой эталон при запуске аудита.
 
@@ -56,12 +57,17 @@
 
 ## Установка
 
+Готовый бинарник — см. раздел «Исполняемый файл». Из исходников:
+
 ```bash
 python3 -m venv venv
-./venv/bin/pip install -r requirements.txt
+./venv/bin/pip install -r requirements-runtime.txt      # только для работы
+./venv/bin/pip install -r requirements.txt              # окружение разработки (pytest, PyInstaller)
 # для проверки токенов в прокси-режиме (опционально):
 ./venv/bin/pip install transformers jinja2
 ```
+
+Ниже `llmverify` = `./venv/bin/python -m llmverify` или `dist/llmverify`.
 
 ## Использование
 
@@ -97,7 +103,44 @@ export PROVIDER_KEY=...
 
 Коды выхода `compare`: `0` pass, `3` warn, `2` fail, `4` inconclusive, `1` ошибка — удобно для CI/cron.
 
-### 3. Сервис
+### 3. Пакетный сбор и сопоставление (`scan`, `library`)
+
+Список моделей описывается в YAML (пример — `models.example.yaml`): endpoint'ы с именами переменных
+окружения для ключей и модели — доверенные эталоны и модели провайдеров.
+
+```bash
+export PROVIDER_X_KEY=... VENDOR_KEY=...
+llmverify scan --models models.yaml --library fingerprints --report tmp/scan.json --strict
+```
+
+Для каждой модели `scan` снимает отпечаток, кладёт его в библиотеку и показывает ближайшие отпечатки
+среди уже собранных. Затем выполняет полное сравнение:
+
+| Модель в YAML | С чем сравнивается |
+|---|---|
+| задан `reference: <label>` | с этим доверенным эталоном — «то ли нам продают» |
+| `trusted: true` | с прошлым доверенным снимком той же метки — контроль дрейфа источника |
+| ни то, ни другое | с ближайшим доверенным эталоном — «что это на самом деле» |
+
+Опции: `--only a,b` — часть моделей; `--skip-existing` — не пересобирать метки, уже лежащие в библиотеке;
+`--parallel N` — модели параллельно (по умолчанию 1, чтобы замеры латентности не мешали друг другу);
+`--no-compare`; `--json`. Сбой одной модели не прерывает прогон (код выхода 1); с `--strict` любой `FAIL`
+даёт код 2 — удобно для cron/CI.
+
+Работа с библиотекой (отпечаток задаётся файлом, id или label):
+
+```bash
+llmverify library list
+llmverify library match provider-x/cheap-unknown --trusted-only
+llmverify library matrix                     # последний снимок каждой метки; --all-snapshots, --csv, --json
+llmverify library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
+```
+
+Матрица показывает попарные расстояния (0 — неотличимы, 1 — максимально далеки): по ней видно, какие
+«разные» модели провайдеров на деле одна и та же модель, и к какому эталону каждая ближе.
+Каталог библиотеки по умолчанию — `./fingerprints` или `$LLMVERIFY_LIBRARY`.
+
+### 4. Сервис
 
 ```bash
 cp config.example.yaml config.yaml   # отредактировать
@@ -122,6 +165,25 @@ export LLMVERIFY_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=...
 Для критического алерта используется `llmverify_audit_consecutive_failures >= 2`: счётчик меняется только
 после нового завершённого аудита, поэтому удержание старого `FAIL` не имитирует подтверждение.
 Пример алертов — `deploy/alerts.yaml`.
+
+## Исполняемый файл (PyInstaller)
+
+```bash
+scripts/build.sh                 # → dist/llmverify и dist/llmverify.sha256
+dist/llmverify --version
+dist/llmverify scan --models models.yaml
+```
+
+- Один файл, без Python на целевой машине; встроенный набор проб доступен как `--suite default`.
+- Бинарник привязан к ОС и архитектуре. На Linux он требует glibc **не новее, чем на машине сборки**:
+  сборка на Ubuntu 24.04 требует glibc 2.38 и не запустится на Debian 12, Ubuntu 22.04 и RHEL 9.
+  Для переносимой сборки (glibc 2.31) используйте контейнер:
+  `docker build -f packaging/Dockerfile.build --output dist .`
+- Проверить требование к glibc у собранного файла: запустите его (например, `serve`), найдите каталог
+  распаковки `/tmp/_MEI*` и выполните
+  `find /tmp/_MEI* -name '*.so*' -exec objdump -T {} \; | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1`.
+- transformers в сборку не входит (иначе гигабайты): в бинарнике прокси не сверяет токены, остальное
+  работает полностью. Для прокси с проверкой токенов запускайте из исходников или Docker-образа.
 
 ## Калибровка порогов
 
@@ -164,4 +226,5 @@ export LLMVERIFY_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=...
 ```
 
 Тесты идут на фейковом провайдере (`tests/fake_provider.py`) с моделями `alpha`, `alpha-q` (квантизация),
-`alpha-mix` (частичная подмена 50/50), `alpha-sys` (скрытый системный промпт) и `beta` (другое семейство).
+`alpha-mix` (частичная подмена 50/50), `alpha-sys` (скрытый системный промпт), `alpha-nolp` (endpoint без
+logprobs) и `beta` (другое семейство).

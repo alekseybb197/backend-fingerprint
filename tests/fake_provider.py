@@ -5,6 +5,7 @@
   alpha-q    — те же веса, но «квантизованные» (детерминированный сдвиг логитов)
   alpha-sys  — оригинал, но провайдер подмешивает скрытый системный промпт (+17 токенов)
   alpha-mix  — 50% запросов alpha и 50% alpha-q с неизменным токенизатором
+  alpha-nolp — оригинал за endpoint, который игнорирует параметр logprobs
   beta       — другое семейство: другой токенизатор и другие веса
 """
 from __future__ import annotations
@@ -31,6 +32,7 @@ MODELS = {
     "alpha-q": {"family": "alpha", "seed": "alpha", "quant": 0.6, "hidden": 0},
     "alpha-sys": {"family": "alpha", "seed": "alpha", "quant": 0.0, "hidden": 17},
     "alpha-mix": {"family": "alpha", "seed": "alpha", "quant": 0.0, "hidden": 0},
+    "alpha-nolp": {"family": "alpha", "seed": "alpha", "quant": 0.0, "hidden": 0, "no_logprobs": True},
     "beta": {"family": "beta", "seed": "beta", "quant": 0.0, "hidden": 0},
 }
 OVERHEAD = {"alpha": 5, "beta": 8}
@@ -102,7 +104,7 @@ def create_fake_app(seed: int = 0) -> FastAPI:
         pt = OVERHEAD[fam] + m["hidden"] + message_tokens(fam, msgs)
         temp = float(body.get("temperature", 1.0))
         max_t = int(body.get("max_tokens", 16))
-        top_k = int(body.get("top_logprobs", 0)) if body.get("logprobs") else None
+        top_k = int(body.get("top_logprobs", 0)) if body.get("logprobs") and not m.get("no_logprobs") else None
         prefix = f"I am the {fam} assistant." if "who are you" in prompt.lower() else ""
 
         if body.get("stream"):

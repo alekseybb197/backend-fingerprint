@@ -1,0 +1,23 @@
+# Переносимая сборка бинарника llmverify для Linux x86_64.
+# Бинарник PyInstaller требует glibc не новее, чем на машине сборки, поэтому собираем
+# на старой базе: bullseye = glibc 2.31 (Debian 11+, Ubuntu 20.04+, RHEL/Alma 9+ — у них 2.34).
+#
+#   docker build -f packaging/Dockerfile.build --output dist .
+#
+# Результат: dist/llmverify. Если тег bullseye недоступен, используйте 3.13-slim-bookworm (glibc 2.36).
+FROM python:3.13-slim-bullseye AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends binutils \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY requirements-runtime.txt requirements-build.txt ./
+RUN pip install --no-cache-dir -r requirements-runtime.txt -r requirements-build.txt
+COPY llmverify ./llmverify
+COPY packaging ./packaging
+RUN pyinstaller --clean --noconfirm --workpath /tmp/build --distpath /out packaging/llmverify.spec \
+ && /out/llmverify --version \
+ && /out/llmverify suites \
+ && cd /out && sha256sum llmverify > llmverify.sha256
+
+FROM scratch
+COPY --from=build /out/llmverify /out/llmverify.sha256 /

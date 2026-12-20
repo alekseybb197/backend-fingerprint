@@ -31,8 +31,17 @@ groups:
         annotations:
           summary: "prompt_tokens провайдера расходятся с локальным токенизатором на боевом трафике"
 
+      # last_timestamp инициализируется временем старта сервиса, поэтому алерт сработает
+      # и тогда, когда ни один аудит не завершился с момента запуска.
       - alert: LLMVerifyAuditsStale
         expr: time() - llmverify_audit_last_timestamp > 3 * llmverify_audit_interval_seconds
         labels: {severity: warning}
         annotations:
-          summary: "Аудиты {{ $labels.target }} давно не выполнялись"
+          summary: "Аудиты {{ $labels.target }} давно не завершались успешно"
+
+      # Аудит падает исключением (нет эталона, недоверенный эталон, нет ключа, endpoint недоступен).
+      - alert: LLMVerifyAuditErrors
+        expr: increase(llmverify_audit_errors_total[12h]) >= 2
+        labels: {severity: warning}
+        annotations:
+          summary: "Аудиты {{ $labels.target }} завершаются ошибкой — см. логи сервиса"

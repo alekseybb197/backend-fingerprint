@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.0 — 2026-12-19
+
+- ADR-0003: пакетный сбор, сопоставление с библиотекой, исправления 0.2.0, бинарная сборка.
+- `scan --models models.yaml`: сбор отпечатков списка моделей в библиотеку, ближайшие отпечатки и полное
+  сравнение (явный `reference`, контроль дрейфа для доверенных снимков, иначе ближайший доверенный эталон).
+- `library list|match|matrix|compare`: отпечатки адресуются файлом, id или label; матрица попарных расстояний
+  (текст/CSV/JSON); `compare`/`identify` также принимают id/label; команда `suites`; `--version`.
+- `fingerprint_distance` — общая симметричная функция расстояния для `identify` и матрицы.
+- Suite можно задавать именем встроенного набора (`default`); относительные пути в `models.yaml` — от файла.
+- Исправлено: `endpoint_metadata` давал ложный `warn` на каждом аудите с `probe_fraction < 1` (сравнивались
+  счётчики) и сравнивал имена моделей разных endpoint; теперь — множества, только для того же endpoint,
+  плюс `warn` при нескольких `model`/`system_fingerprint` внутри одного снимка.
+- Исправлено: отсутствие logprobs у endpoint считалось ошибкой сбора (`collection=warn` навсегда);
+  добавлено поле `notices`, 400/404/422/501 трактуются как «не поддерживается».
+- Исправлено: streaming-прокси терял `usage` в последнем SSE event без завершающей пустой строки.
+- Исправлено: HF-токенизатор прокси загружался синхронно в event loop — теперь в потоке под блокировкой.
+- Исправлено: gauge пропущенной проверки сохранял значение прошлого аудита — теперь NaN.
+- Исправлено: `llmverify_audit_last_timestamp` и `consecutive_failures` инициализируются при старте,
+  алерт `LLMVerifyAuditsStale` срабатывает, даже если аудиты падают с запуска; добавлен `LLMVerifyAuditErrors`.
+- Сборка PyInstaller onefile: `packaging/llmverify.spec`, `scripts/build.sh`, `packaging/Dockerfile.build`
+  (glibc 2.31) для переносимого бинарника.
+- Зависимости разделены: `requirements-runtime.txt` (Docker, бинарник), `requirements-build.txt`;
+  `requirements.txt` — полный freeze venv. Dockerfile ставит только рабочие зависимости.
+- Тесты: регрессии на все исправления, scan/library/matrix, endpoint без logprobs (`alpha-nolp`).
+
 ## 0.2.0 — 2026-12-19
 
 - ADR-0002: устойчивое сравнение top-k, контроль полноты сбора и подтверждение повторных `FAIL`.

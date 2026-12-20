@@ -18,11 +18,12 @@ import httpx
 import numpy as np
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest, CONTENT_TYPE_LATEST
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.background import BackgroundTask
 
+from llmverify import __version__
 from llmverify.client import ChatClient
 from llmverify.collector import collect
 from llmverify.compare import Report, Thresholds, compare
@@ -132,7 +133,7 @@ class Metrics:
         self.top1 = Gauge("llmverify_logprob_top1_agreement", "совпадение top-1", ["target"], registry=r)
         self.js = Gauge("llmverify_logprob_js_median", "медианная Jensen–Shannon divergence", ["target"], registry=r)
         self.mmd_p = Gauge("llmverify_mmd_pvalue", "p-value MMD-теста", ["target"], registry=r)
-        self.last_ts = Gauge("llmverify_audit_last_timestamp", "unix time последнего завершённого аудита", ["target"], registry=r)
+        self.last_ts = Gauge("llmverify_audit_last_timestamp", "unix time последнего завершённого аудита (или старта сервиса)", ["target"], registry=r)
         self.last_attempt = Gauge("llmverify_audit_last_attempt_timestamp", "unix time последней попытки аудита", ["target"], registry=r)
         self.interval = Gauge("llmverify_audit_interval_seconds", "настроенный базовый интервал аудита", ["target"], registry=r)
         self.consecutive_failures = Gauge(
@@ -152,16 +153,17 @@ class Metrics:
         for ch in rep.checks:
             self.check.labels(target, ch.name).set(STATUS_CODE[ch.status])
         m = lambda name: (rep.check(name).metrics if rep.check(name) else {})  # noqa: E731
-        if (v := m("tokenizer").get("match")) is not None:
-            self.tok_match.labels(target).set(v)
-        if (v := m("tokenizer").get("template_overhead_delta")) is not None:
-            self.overhead.labels(target).set(v)
-        if (v := m("logprobs").get("top1_agreement")) is not None:
-            self.top1.labels(target).set(v)
-        if (v := m("logprobs").get("js_median")) is not None:
-            self.js.labels(target).set(v)
-        if (v := m("mmd").get("p_value")) is not None:
-            self.mmd_p.labels(target).set(v)
+        # Если проверка в этом аудите пропущена, значение из прошлого аудита нельзя
+        # оставлять в gauge — алерты и дашборды увидят его как текущее. Ставим NaN.
+        for gauge, check, key in (
+            (self.tok_match, "tokenizer", "match"),
+            (self.overhead, "tokenizer", "template_overhead_delta"),
+            (self.top1, "logprobs", "top1_agreement"),
+            (self.js, "logprobs", "js_median"),
+            (self.mmd_p, "mmd", "p_value"),
+        ):
+            v = m(check).get(key)
+            gauge.labels(target).set(float(v) if v is not None else float("nan"))
 
 
 # --- подсчёт токенов для прокси -------------------------------------------
@@ -191,6 +193,12 @@ class SSEUsageExtractor:
             # Слишком большой SSE event: проверку пропускаем, проксирование не ломаем.
             self.disabled = True
             self.buffer = b""
+
+    def close(self) -> None:
+        """Разбирает хвост буфера: последний event может прийти без завершающей пустой строки."""
+        if not self.disabled and self.buffer.strip():
+            self._parse_event(self.buffer)
+        self.buffer = b""
 
     def _parse_event(self, event: bytes) -> None:
         data = [line[5:].lstrip() for line in event.splitlines() if line.startswith(b"data:")]
@@ -236,6 +244,8 @@ class ServiceState:
         self.targets = {t.name: t for t in cfg.targets}
         for t in cfg.targets:
             self.metrics.interval.labels(t.name).set(t.interval)
+            self.metrics.last_ts.labels(t.name).set_to_current_time()
+            self.metrics.consecutive_failures.labels(t.name).set(0)
         self.locks = {t.name: asyncio.Lock() for t in cfg.targets}
         self.last: dict[str, dict[str, Any]] = {}
         self._consecutive_failures = {t.name: 0 for t in cfg.targets}
@@ -244,6 +254,7 @@ class ServiceState:
         self._proxy_http: httpx.AsyncClient | None = None
         self._token_counter = token_counter
         self._token_counter_loaded = token_counter is not None
+        self._token_counter_lock = asyncio.Lock()
         self._sr = secrets.SystemRandom()
 
     # suites кешируются; относительные пути — от рабочего каталога сервиса
@@ -321,11 +332,24 @@ class ServiceState:
                 timeout=self.cfg.proxy.timeout_s)
         return self._proxy_http
 
-    def token_counter(self) -> TokenCounter | None:
-        if not self._token_counter_loaded:
-            self._token_counter_loaded = True
-            if self.cfg.proxy.hf_tokenizer:
-                self._token_counter = hf_token_counter(self.cfg.proxy.hf_tokenizer)
+    async def token_counter(self) -> TokenCounter | None:
+        """Лениво загружает HF-токенизатор в отдельном потоке.
+
+        AutoTokenizer.from_pretrained может скачивать файлы с хаба — синхронный вызов
+        в обработчике блокировал бы весь event loop, включая проксирование.
+        """
+        if self._token_counter_loaded:
+            return self._token_counter
+        async with self._token_counter_lock:
+            if not self._token_counter_loaded:
+                if self.cfg.proxy.hf_tokenizer:
+                    try:
+                        self._token_counter = await asyncio.to_thread(hf_token_counter, self.cfg.proxy.hf_tokenizer)
+                    except Exception:
+                        log.exception("не удалось загрузить токенизатор %s — проверка токенов отключена",
+                                      self.cfg.proxy.hf_tokenizer)
+                        self._token_counter = None
+                self._token_counter_loaded = True
         return self._token_counter
 
     async def check_tokens(self, body: dict[str, Any], resp: dict[str, Any]) -> None:
@@ -338,8 +362,10 @@ class ServiceState:
             return
         pt = (resp.get("usage") or {}).get("prompt_tokens")
         try:
-            counter = self.token_counter()
-            if not isinstance(pt, int) or counter is None:
+            if not isinstance(pt, int):
+                return
+            counter = await self.token_counter()
+            if counter is None:
                 return
             expected = await asyncio.to_thread(counter, msgs) + self.cfg.proxy.template_overhead
         except Exception:
@@ -364,7 +390,7 @@ def create_app(cfg: ServiceConfig, *, http_factory: Callable[[], httpx.AsyncClie
         yield
         await state.stop()
 
-    app = FastAPI(title="llmverify", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="llmverify", version=__version__, lifespan=lifespan)
     app.state.svc = state
 
     def bearer(request: Request) -> str:
@@ -444,6 +470,8 @@ def create_app(cfg: ServiceConfig, *, http_factory: Callable[[], httpx.AsyncClie
                 yield chunk
         finally:
             await up.aclose()
+            if extractor is not None:
+                extractor.close()
             if extractor is not None and extractor.usage is not None:
                 try:
                     await state.check_tokens(body, {"usage": extractor.usage})

@@ -53,6 +53,9 @@ class Fingerprint(BaseModel):
     behavior: dict[str, list[str]] = Field(default_factory=dict)
     latency: LatencyStats = Field(default_factory=LatencyStats)
     errors: list[str] = Field(default_factory=list)
+    # Служебные заметки сбора (например, «провайдер не поддерживает logprobs»).
+    # В отличие от errors, не означают потерю запланированных данных.
+    notices: list[str] = Field(default_factory=list)
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)
@@ -108,6 +111,20 @@ class Library:
             return self.items[ref]
         cands = [fp for fp in self.items.values() if fp.label == ref and fp.trusted]
         return max(cands, key=lambda f: f.created_at) if cands else None
+
+    def find(self, ref: str) -> Fingerprint | None:
+        """Точный id или самый свежий отпечаток с таким label (независимо от trusted)."""
+        if ref in self.items:
+            return self.items[ref]
+        cands = [fp for fp in self.items.values() if fp.label == ref]
+        return max(cands, key=lambda f: f.created_at) if cands else None
+
+    def latest_per_label(self) -> list[Fingerprint]:
+        best: dict[str, Fingerprint] = {}
+        for fp in self.items.values():
+            if fp.label not in best or fp.created_at > best[fp.label].created_at:
+                best[fp.label] = fp
+        return sorted(best.values(), key=lambda f: f.label)
 
     def __len__(self) -> int:
         return len(self.items)

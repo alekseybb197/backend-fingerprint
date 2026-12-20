@@ -26,7 +26,7 @@ targets:
     model: qwen-coder-32b
     api_key_env: PROVIDER_X_KEY
     reference: qwen2.5-coder-32b@bf16     # id или label доверенного эталона
-    suite: llmverify/suites/default.yaml
+    suite: default        # имя встроенного набора или путь к YAML
     interval: 6h          # s/m/h/d
     jitter: 0.3           # ±30%, криптостойкий ГСЧ
     probe_fraction: 0.5   # случайное подмножество проб в каждом аудите
