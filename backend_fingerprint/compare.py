@@ -9,8 +9,8 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
-from llmverify import stats
-from llmverify.fingerprint import Fingerprint, Library, utcnow
+from backend_fingerprint import stats
+from backend_fingerprint.fingerprint import Fingerprint, Library, utcnow
 
 Status = Literal["pass", "warn", "fail", "skip"]
 Verdict = Literal["pass", "warn", "fail", "inconclusive"]

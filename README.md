@@ -1,5 +1,4 @@
-# llmverify
-
+# backend-fingerprint
 Сбор отпечатков (fingerprints) LLM и обнаружение подмены модели у провайдера:
 другое семейство, модель поменьше, квантизация, скрытый системный промпт.
 
@@ -67,7 +66,7 @@ python3 -m venv venv
 ./venv/bin/pip install transformers jinja2
 ```
 
-Ниже `llmverify` = `./venv/bin/python -m llmverify` или `dist/llmverify`.
+Ниже `backend-fingerprint` = `./venv/bin/python -m backend_fingerprint` или `dist/backend-fingerprint`.
 
 ## Использование
 
@@ -80,7 +79,7 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 ```
 
 ```bash
-./venv/bin/python -m llmverify collect \
+./venv/bin/python -m backend_fingerprint collect \
   --base-url http://localhost:8000/v1 --model Qwen/Qwen2.5-Coder-32B-Instruct \
   --label qwen2.5-coder-32b@bf16 --trusted --out fingerprints/
 ```
@@ -94,11 +93,11 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 
 ```bash
 export PROVIDER_KEY=...
-./venv/bin/python -m llmverify collect --base-url https://api.provider.example/v1 \
+./venv/bin/python -m backend_fingerprint collect --base-url https://api.provider.example/v1 \
   --model qwen-coder-32b --api-key-env PROVIDER_KEY --label provider-x --out tmp/provider-x.json
 
-./venv/bin/python -m llmverify compare tmp/provider-x.json fingerprints/qwen2.5-coder-32b-*.json
-./venv/bin/python -m llmverify identify tmp/provider-x.json --library fingerprints/
+./venv/bin/python -m backend_fingerprint compare tmp/provider-x.json fingerprints/qwen2.5-coder-32b-*.json
+./venv/bin/python -m backend_fingerprint identify tmp/provider-x.json --library fingerprints/
 ```
 
 Коды выхода `compare`: `0` pass, `3` warn, `2` fail, `4` inconclusive, `1` ошибка — удобно для CI/cron.
@@ -110,7 +109,7 @@ export PROVIDER_KEY=...
 
 ```bash
 export PROVIDER_X_KEY=... VENDOR_KEY=...
-llmverify scan --models models.yaml --library fingerprints --report tmp/scan.json --strict
+backend-fingerprint scan --models models.yaml --library fingerprints --report tmp/scan.json --strict
 ```
 
 Для каждой модели `scan` снимает отпечаток, кладёт его в библиотеку и показывает ближайшие отпечатки
@@ -130,22 +129,22 @@ llmverify scan --models models.yaml --library fingerprints --report tmp/scan.jso
 Работа с библиотекой (отпечаток задаётся файлом, id или label):
 
 ```bash
-llmverify library list
-llmverify library match provider-x/cheap-unknown --trusted-only
-llmverify library matrix                     # последний снимок каждой метки; --all-snapshots, --csv, --json
-llmverify library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
+backend-fingerprint library list
+backend-fingerprint library match provider-x/cheap-unknown --trusted-only
+backend-fingerprint library matrix                     # последний снимок каждой метки; --all-snapshots, --csv, --json
+backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 ```
 
 Матрица показывает попарные расстояния (0 — неотличимы, 1 — максимально далеки): по ней видно, какие
 «разные» модели провайдеров на деле одна и та же модель, и к какому эталону каждая ближе.
-Каталог библиотеки по умолчанию — `./fingerprints` или `$LLMVERIFY_LIBRARY`.
+Каталог библиотеки по умолчанию — `./fingerprints` или `$BACKEND_FINGERPRINT_LIBRARY`.
 
 ### 4. Сервис
 
 ```bash
 cp config.example.yaml config.yaml   # отредактировать
-export LLMVERIFY_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=...
-./venv/bin/python -m llmverify serve --config config.yaml --host 127.0.0.1 --port 8088
+export BACKEND_FINGERPRINT_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=...
+./venv/bin/python -m backend_fingerprint serve --config config.yaml --host 127.0.0.1 --port 8088
 ```
 
 | Метод | Путь | Описание |
@@ -160,18 +159,18 @@ export LLMVERIFY_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=...
 | GET | `/api/reports/{target}/{file}` | отчёт |
 | POST | `/v1/chat/completions` | прокси к провайдеру (если `proxy.enabled`) |
 
-Ключевые метрики: `llmverify_audit_verdict`, `llmverify_check_status`, `llmverify_logprob_js_median`,
-`llmverify_mmd_pvalue`, `llmverify_template_overhead_delta`, `llmverify_proxy_token_mismatch_total`.
-Для критического алерта используется `llmverify_audit_consecutive_failures >= 2`: счётчик меняется только
+Ключевые метрики: `backend_fingerprint_audit_verdict`, `backend_fingerprint_check_status`, `backend_fingerprint_logprob_js_median`,
+`backend_fingerprint_mmd_pvalue`, `backend_fingerprint_template_overhead_delta`, `backend_fingerprint_proxy_token_mismatch_total`.
+Для критического алерта используется `backend_fingerprint_audit_consecutive_failures >= 2`: счётчик меняется только
 после нового завершённого аудита, поэтому удержание старого `FAIL` не имитирует подтверждение.
 Пример алертов — `deploy/alerts.yaml`.
 
 ## Исполняемый файл (PyInstaller)
 
 ```bash
-scripts/build.sh                 # → dist/llmverify и dist/llmverify.sha256
-dist/llmverify --version
-dist/llmverify scan --models models.yaml
+scripts/build.sh                 # → dist/backend-fingerprint и dist/backend-fingerprint.sha256
+dist/backend-fingerprint --version
+dist/backend-fingerprint scan --models models.yaml
 ```
 
 - Один файл, без Python на целевой машине; встроенный набор проб доступен как `--suite default`.
@@ -187,7 +186,7 @@ dist/llmverify scan --models models.yaml
 
 ## Калибровка порогов
 
-Пороги по умолчанию (`Thresholds` в `llmverify/compare.py`) — разумный старт, но откалибруйте их:
+Пороги по умолчанию (`Thresholds` в `backend_fingerprint/compare.py`) — разумный старт, но откалибруйте их:
 
 1. Снимите эталон несколько раз в разное время и сопоставьте независимые пары снимков — так оценивается
    межснимочный шум и частота ложных `FAIL`. Повторы внутри одного снимка измеряют только локальный шум.

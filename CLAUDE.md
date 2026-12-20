@@ -1,35 +1,36 @@
 # CLAUDE.md
 
-Проект llmverify: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0003`.
+Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0003`.
 
 ## Структура
 
-- `llmverify/client.py` — httpx-клиент OpenAI-compatible API (ретраи, стрим)
-- `llmverify/probes.py`, `llmverify/suites/default.yaml` — набор проб и хеши проб
-- `llmverify/collector.py` — сбор отпечатка
-- `llmverify/stats.py` — JS для top-k logprobs, char-ngram признаки, MMD-тест
-- `llmverify/compare.py` — проверки, вердикт, `fingerprint_distance`, identify, вывод
-- `llmverify/catalog.py` — `scan` по models.yaml, выбор эталона, матрица расстояний
-- `llmverify/cli.py` — CLI (collect, compare, identify, scan, library, suites, serve)
-- `llmverify/service.py` — FastAPI: планировщик, метрики, API, прокси
+- `backend_fingerprint/client.py` — httpx-клиент OpenAI-compatible API (ретраи, стрим)
+- `backend_fingerprint/probes.py`, `backend_fingerprint/suites/default.yaml` — набор проб и хеши проб
+- `backend_fingerprint/collector.py` — сбор отпечатка
+- `backend_fingerprint/stats.py` — JS для top-k logprobs, char-ngram признаки, MMD-тест
+- `backend_fingerprint/compare.py` — проверки, вердикт, `fingerprint_distance`, identify, вывод
+- `backend_fingerprint/catalog.py` — `scan` по models.yaml, выбор эталона, матрица расстояний
+- `backend_fingerprint/cli.py` — CLI (collect, compare, identify, scan, library, suites, serve)
+- `backend_fingerprint/service.py` — FastAPI: планировщик, метрики, API, прокси
 - `tests/fake_provider.py` — фейковый провайдер для тестов
 - `packaging/` — PyInstaller spec, точка входа, Dockerfile.build; `scripts/build.sh` — сборка бинарника
 
 ## Политики
 
-- Все временные файлы, вспомогательные скрипты и планы — только в `tmp/` проекта, не в системном /tmp.
-- Не менять рабочий каталог: всегда корень проекта и относительные пути.
-- Никогда не коммитить самостоятельно — только подготовить коммит.
-- Python запускать только из `./venv`; пакеты ставить только в venv и после каждого изменения пересохранять `requirements.txt`.
+- Все временные файлы, инструментальные скрипты, рабочие планы и прочие технические данные — только в `tmp/` в корне рабочей директории проекта. Системный /tmp и любую иную папку с именем `tmp` вне проекта использовать запрещено.
+- Не менять рабочий каталог исполнения: всегда корень проекта, все остальные ресурсы указываются относительными путями от рабочей папки проекта.
+- Никогда не делать самостоятельно коммит — только подготавливать его.
+- Любой созданный или запускаемый Python-скрипт исполнять только из локального виртуального окружения `./venv`.
+- Все необходимые Python-компоненты устанавливать только в локальное окружение `./venv`; после любого изменения `venv` пересохранять `requirements.txt`.
+- Диалоги, документация, комментарии и сам `CLAUDE.md` — на русском языке.
+- Каждое изменение фиксировать в `changelog.md`, чтобы вести историю разработки.
 - Новая рабочая зависимость — также в `requirements-runtime.txt` (пин версии), сборочная — в `requirements-build.txt`.
 - Встроенные ресурсы искать через `probes.package_dir()` (учитывает `sys._MEIPASS` в бинарнике).
-- Диалоги, документация, комментарии и этот файл — на русском.
-- Каждое изменение фиксировать в `changelog.md`.
 - Изменения методики — сначала ADR в `docs/adr/`, потом код.
 - id проб в suite не менять: от них зависит сопоставимость с существующими эталонами.
 
 ## Команды
 
 - Тесты: `./venv/bin/python -m pytest -q`
-- CLI: `./venv/bin/python -m llmverify --help`
-- Бинарник: `scripts/build.sh` → `dist/llmverify`
+- CLI: `./venv/bin/python -m backend_fingerprint --help`
+- Бинарник: `scripts/build.sh` → `dist/backend-fingerprint`

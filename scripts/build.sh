@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Сборка исполняемого файла llmverify через PyInstaller.
-# Запускать из корня проекта. Бинарник: dist/llmverify (Linux/macOS) или dist/llmverify.exe (Windows).
+# Сборка исполняемого файла backend-fingerprint через PyInstaller.
+# Запускать из корня проекта. Бинарник: dist/backend-fingerprint (Linux/macOS) или dist/backend-fingerprint.exe (Windows).
 # Бинарник привязан к ОС/архитектуре и (на Linux) к версии glibc машины сборки —
 # для переносимости собирайте на самой старой целевой системе или через packaging/Dockerfile.build.
 set -euo pipefail
@@ -11,10 +11,10 @@ set -euo pipefail
 ./venv/bin/pyinstaller --clean --noconfirm \
   --workpath tmp/pyinstaller-build \
   --distpath dist \
-  packaging/llmverify.spec
+  packaging/backend-fingerprint.spec
 
-BIN=dist/llmverify
-[[ -f dist/llmverify.exe ]] && BIN=dist/llmverify.exe
+BIN=dist/backend-fingerprint
+[[ -f dist/backend-fingerprint.exe ]] && BIN=dist/backend-fingerprint.exe
 "$BIN" --version
 "$BIN" suites >/dev/null
 ( cd dist && sha256sum "$(basename "$BIN")" > "$(basename "$BIN").sha256" )

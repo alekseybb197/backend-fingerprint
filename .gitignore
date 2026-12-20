@@ -1,6 +1,13 @@
 venv/
 tmp/
-.claude/
+# Claude Code: игнорируем служебное содержимое, настройки проекта оставляем в git
+.claude/*
+!.claude/settings.json
+!.claude/settings.local.json
+!.claude/commands/
+!.claude/commands/**
+!.claude/agents/
+!.claude/agents/**
 __pycache__/
 *.pyc
 .pytest_cache/

@@ -2,8 +2,8 @@ import math
 
 import numpy as np
 
-from llmverify import stats
-from llmverify.client import sanitize_url
+from backend_fingerprint import stats
+from backend_fingerprint.client import sanitize_url
 
 
 def test_topk_js_identical_is_zero():

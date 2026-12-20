@@ -11,15 +11,15 @@ import secrets
 import sys
 from pathlib import Path
 
-from llmverify import __version__
-from llmverify.client import ChatClient
-from llmverify.collector import collect
-from llmverify.compare import Thresholds, compare, identify, render_report
-from llmverify.fingerprint import Fingerprint, Library
-from llmverify.probes import builtin_suites, load_suite
+from backend_fingerprint import __version__
+from backend_fingerprint.client import ChatClient
+from backend_fingerprint.collector import collect
+from backend_fingerprint.compare import Thresholds, compare, identify, render_report
+from backend_fingerprint.fingerprint import Fingerprint, Library
+from backend_fingerprint.probes import builtin_suites, load_suite
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
-DEFAULT_LIBRARY = os.environ.get("LLMVERIFY_LIBRARY", "fingerprints")
+DEFAULT_LIBRARY = os.environ.get("BACKEND_FINGERPRINT_LIBRARY", "fingerprints")
 
 
 class CLIError(Exception):
@@ -107,7 +107,7 @@ def _match(a: argparse.Namespace) -> int:
 
 
 def _scan(a: argparse.Namespace) -> int:
-    from llmverify.catalog import load_scan_config, render_scan, scan, scan_summary
+    from backend_fingerprint.catalog import load_scan_config, render_scan, scan, scan_summary
     try:
         cfg = load_scan_config(a.models)
     except (OSError, ValueError) as e:
@@ -155,7 +155,7 @@ def _library_list(a: argparse.Namespace) -> int:
 
 
 def _library_matrix(a: argparse.Namespace) -> int:
-    from llmverify.catalog import distance_matrix, matrix_csv, render_matrix
+    from backend_fingerprint.catalog import distance_matrix, matrix_csv, render_matrix
     lib = Library.load_dir(a.library)
     fps = sorted(lib.items.values(), key=lambda f: (f.label, f.created_at)) if a.all_snapshots else lib.latest_per_label()
     if a.labels:
@@ -182,7 +182,7 @@ def _suites(_: argparse.Namespace) -> int:
 
 def _serve(a: argparse.Namespace) -> int:
     import uvicorn
-    from llmverify.service import create_app, load_config
+    from backend_fingerprint.service import create_app, load_config
     app = create_app(load_config(a.config))
     uvicorn.run(app, host=a.host, port=a.port, log_level=a.log_level)
     return 0
@@ -191,14 +191,14 @@ def _serve(a: argparse.Namespace) -> int:
 # --- парсер -----------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="llmverify", description="Отпечатки LLM и обнаружение подмены модели")
-    p.add_argument("-V", "--version", action="version", version=f"llmverify {__version__}")
+    p = argparse.ArgumentParser(prog="backend-fingerprint", description="Отпечатки LLM и обнаружение подмены модели")
+    p.add_argument("-V", "--version", action="version", version=f"backend-fingerprint {__version__}")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def lib_arg(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--library", default=DEFAULT_LIBRARY,
-                        help="каталог библиотеки отпечатков (по умолчанию $LLMVERIFY_LIBRARY или ./fingerprints)")
+                        help="каталог библиотеки отпечатков (по умолчанию $BACKEND_FINGERPRINT_LIBRARY или ./fingerprints)")
 
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
     c.add_argument("--base-url", required=True, help="напр. https://api.provider.com/v1")

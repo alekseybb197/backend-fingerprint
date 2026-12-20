@@ -178,7 +178,7 @@ class Suite(BaseModel):
 def package_dir() -> Path:
     """Каталог пакета; в сборке PyInstaller (onefile) данные распакованы в sys._MEIPASS."""
     base = getattr(sys, "_MEIPASS", None)
-    return Path(base) / "llmverify" if base else Path(__file__).parent
+    return Path(base) / "backend_fingerprint" if base else Path(__file__).parent
 
 
 BUILTIN_SUITES_DIR = package_dir() / "suites"

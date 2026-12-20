@@ -1,7 +1,7 @@
-# Конфигурация сервиса llmverify. Секреты — только через переменные окружения.
+# Конфигурация сервиса backend-fingerprint. Секреты — только через переменные окружения.
 library_dir: fingerprints        # каталог эталонов (*.json, collect --trusted)
 reports_dir: reports             # сюда пишутся отпечатки аудитов и отчёты
-admin_token_env: LLMVERIFY_ADMIN_TOKEN   # без него admin API выключен
+admin_token_env: BACKEND_FINGERPRINT_ADMIN_TOKEN   # без него admin API выключен
 
 thresholds:
   tokenizer_min_match: 1.0
@@ -38,8 +38,8 @@ proxy:
   enabled: false
   upstream_base_url: https://api.provider-x.example/v1
   upstream_api_key_env: PROVIDER_X_KEY   # прокси сам подставляет ключ...
-  client_token_env: LLMVERIFY_CLIENT_TOKEN   # ...и тогда клиенты обязаны предъявить этот токен
+  client_token_env: BACKEND_FINGERPRINT_CLIENT_TOKEN   # ...и тогда клиенты обязаны предъявить этот токен
   sample_rate: 0.05
   hf_tokenizer: Qwen/Qwen2.5-Coder-32B-Instruct   # нужен pip install transformers jinja2
-  template_overhead: 0    # калибруется по первым запросам: медиана llmverify_proxy_prompt_token_delta
+  template_overhead: 0    # калибруется по первым запросам: медиана backend_fingerprint_proxy_prompt_token_delta
   timeout_s: 600

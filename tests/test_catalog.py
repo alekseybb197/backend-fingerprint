@@ -6,10 +6,10 @@ import pytest
 import yaml
 
 from conftest import FAKE_BASE, SMALL_SUITE, fake_http
-from llmverify import cli
-from llmverify.catalog import distance_matrix, load_scan_config, scan
-from llmverify.fingerprint import Library
-from llmverify.probes import DEFAULT_SUITE_PATH, resolve_suite_path
+from backend_fingerprint import cli
+from backend_fingerprint.catalog import distance_matrix, load_scan_config, scan
+from backend_fingerprint.fingerprint import Library
+from backend_fingerprint.probes import DEFAULT_SUITE_PATH, resolve_suite_path
 
 
 @pytest.fixture

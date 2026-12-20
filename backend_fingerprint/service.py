@@ -23,14 +23,14 @@ from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, gene
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.background import BackgroundTask
 
-from llmverify import __version__
-from llmverify.client import ChatClient
-from llmverify.collector import collect
-from llmverify.compare import Report, Thresholds, compare
-from llmverify.fingerprint import Library
-from llmverify.probes import DEFAULT_SUITE_PATH, Suite, load_suite
+from backend_fingerprint import __version__
+from backend_fingerprint.client import ChatClient
+from backend_fingerprint.collector import collect
+from backend_fingerprint.compare import Report, Thresholds, compare
+from backend_fingerprint.fingerprint import Library
+from backend_fingerprint.probes import DEFAULT_SUITE_PATH, Suite, load_suite
 
-log = logging.getLogger("llmverify.service")
+log = logging.getLogger("backend_fingerprint.service")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 FILE_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,200}\.json$")
 VERDICT_CODE = {"pass": 0, "warn": 1, "fail": 2, "inconclusive": 3}
@@ -126,26 +126,26 @@ def load_config(path: str | Path) -> ServiceConfig:
 class Metrics:
     def __init__(self, registry: CollectorRegistry):
         r = registry
-        self.verdict = Gauge("llmverify_audit_verdict", "0=pass 1=warn 2=fail 3=inconclusive", ["target"], registry=r)
-        self.check = Gauge("llmverify_check_status", "0=pass 1=warn 2=fail -1=skip", ["target", "check"], registry=r)
-        self.tok_match = Gauge("llmverify_tokenizer_match", "доля совпавших проб токенизатора", ["target"], registry=r)
-        self.overhead = Gauge("llmverify_template_overhead_delta", "Δ накладных токенов шаблона", ["target"], registry=r)
-        self.top1 = Gauge("llmverify_logprob_top1_agreement", "совпадение top-1", ["target"], registry=r)
-        self.js = Gauge("llmverify_logprob_js_median", "медианная Jensen–Shannon divergence", ["target"], registry=r)
-        self.mmd_p = Gauge("llmverify_mmd_pvalue", "p-value MMD-теста", ["target"], registry=r)
-        self.last_ts = Gauge("llmverify_audit_last_timestamp", "unix time последнего завершённого аудита (или старта сервиса)", ["target"], registry=r)
-        self.last_attempt = Gauge("llmverify_audit_last_attempt_timestamp", "unix time последней попытки аудита", ["target"], registry=r)
-        self.interval = Gauge("llmverify_audit_interval_seconds", "настроенный базовый интервал аудита", ["target"], registry=r)
+        self.verdict = Gauge("backend_fingerprint_audit_verdict", "0=pass 1=warn 2=fail 3=inconclusive", ["target"], registry=r)
+        self.check = Gauge("backend_fingerprint_check_status", "0=pass 1=warn 2=fail -1=skip", ["target", "check"], registry=r)
+        self.tok_match = Gauge("backend_fingerprint_tokenizer_match", "доля совпавших проб токенизатора", ["target"], registry=r)
+        self.overhead = Gauge("backend_fingerprint_template_overhead_delta", "Δ накладных токенов шаблона", ["target"], registry=r)
+        self.top1 = Gauge("backend_fingerprint_logprob_top1_agreement", "совпадение top-1", ["target"], registry=r)
+        self.js = Gauge("backend_fingerprint_logprob_js_median", "медианная Jensen–Shannon divergence", ["target"], registry=r)
+        self.mmd_p = Gauge("backend_fingerprint_mmd_pvalue", "p-value MMD-теста", ["target"], registry=r)
+        self.last_ts = Gauge("backend_fingerprint_audit_last_timestamp", "unix time последнего завершённого аудита (или старта сервиса)", ["target"], registry=r)
+        self.last_attempt = Gauge("backend_fingerprint_audit_last_attempt_timestamp", "unix time последней попытки аудита", ["target"], registry=r)
+        self.interval = Gauge("backend_fingerprint_audit_interval_seconds", "настроенный базовый интервал аудита", ["target"], registry=r)
         self.consecutive_failures = Gauge(
-            "llmverify_audit_consecutive_failures", "число подряд идущих завершённых аудитов FAIL", ["target"], registry=r
+            "backend_fingerprint_audit_consecutive_failures", "число подряд идущих завершённых аудитов FAIL", ["target"], registry=r
         )
-        self.duration = Histogram("llmverify_audit_duration_seconds", "длительность аудита", ["target"],
+        self.duration = Histogram("backend_fingerprint_audit_duration_seconds", "длительность аудита", ["target"],
                                   buckets=(10, 30, 60, 120, 300, 600, 1200, 3600), registry=r)
-        self.errors = Counter("llmverify_audit_errors_total", "аудиты, завершившиеся исключением", ["target"], registry=r)
-        self.proxy_requests = Counter("llmverify_proxy_requests_total", "запросы через прокси", ["stream"], registry=r)
-        self.proxy_delta = Histogram("llmverify_proxy_prompt_token_delta", "prompt_tokens провайдера − ожидаемые",
+        self.errors = Counter("backend_fingerprint_audit_errors_total", "аудиты, завершившиеся исключением", ["target"], registry=r)
+        self.proxy_requests = Counter("backend_fingerprint_proxy_requests_total", "запросы через прокси", ["stream"], registry=r)
+        self.proxy_delta = Histogram("backend_fingerprint_proxy_prompt_token_delta", "prompt_tokens провайдера − ожидаемые",
                                      buckets=(-100, -20, -5, -1, 0, 1, 5, 20, 100, 500), registry=r)
-        self.proxy_mismatch = Counter("llmverify_proxy_token_mismatch_total", "запросы с несовпадением токенов", registry=r)
+        self.proxy_mismatch = Counter("backend_fingerprint_proxy_token_mismatch_total", "запросы с несовпадением токенов", registry=r)
 
     def observe_report(self, target: str, rep: Report, consecutive_failures: int) -> None:
         self.verdict.labels(target).set(VERDICT_CODE[rep.verdict])
@@ -390,7 +390,7 @@ def create_app(cfg: ServiceConfig, *, http_factory: Callable[[], httpx.AsyncClie
         yield
         await state.stop()
 
-    app = FastAPI(title="llmverify", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="backend-fingerprint", version=__version__, lifespan=lifespan)
     app.state.svc = state
 
     def bearer(request: Request) -> str:

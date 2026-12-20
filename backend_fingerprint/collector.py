@@ -9,9 +9,9 @@ import random
 import secrets
 from typing import Any
 
-from llmverify.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
-from llmverify.fingerprint import Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
-from llmverify.probes import Suite
+from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
+from backend_fingerprint.fingerprint import Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
+from backend_fingerprint.probes import Suite
 
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200

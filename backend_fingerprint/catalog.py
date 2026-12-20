@@ -22,11 +22,11 @@ import numpy as np
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from llmverify.client import ChatClient
-from llmverify.collector import collect
-from llmverify.compare import Report, Thresholds, compare, fingerprint_distance, identify
-from llmverify.fingerprint import Fingerprint, Library
-from llmverify.probes import load_suite
+from backend_fingerprint.client import ChatClient
+from backend_fingerprint.collector import collect
+from backend_fingerprint.compare import Report, Thresholds, compare, fingerprint_distance, identify
+from backend_fingerprint.fingerprint import Fingerprint, Library
+from backend_fingerprint.probes import load_suite
 
 log = logging.getLogger(__name__)
 LABEL_RE = re.compile(r"^[^\x00-\x1f]{1,120}$")
