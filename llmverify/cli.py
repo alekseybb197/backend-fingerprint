@@ -27,9 +27,13 @@ def _thresholds(path: str | None) -> Thresholds:
 
 async def _collect(a: argparse.Namespace) -> int:
     suite = load_suite(a.suite)
-    if a.probe_fraction < 1.0:
-        import random
-        suite = suite.subset(a.probe_fraction, random.Random())
+    import random
+    import secrets
+    try:
+        suite = suite.subset(a.probe_fraction, random.Random(secrets.randbits(64)))
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
     api_key = os.environ.get(a.api_key_env) if a.api_key_env else None
     if a.api_key_env and not api_key:
         print(f"переменная окружения {a.api_key_env} не задана", file=sys.stderr)

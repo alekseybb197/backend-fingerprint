@@ -153,7 +153,9 @@ class Suite(BaseModel):
     def subset(self, fraction: float, rng: random.Random, min_per_section: int = 3) -> "Suite":
         """Случайная выборка проб: каждый аудит выглядит по-разному, что мешает
         адаптивному провайдеру распознать проверку по фиксированному набору запросов."""
-        if fraction >= 1.0:
+        if not 0.0 < fraction <= 1.0:
+            raise ValueError("fraction должна быть в диапазоне (0, 1]")
+        if fraction == 1.0:
             return self.model_copy(deep=True)
 
         def pick(items: list[Any]) -> list[Any]:

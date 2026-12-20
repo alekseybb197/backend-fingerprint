@@ -5,13 +5,18 @@ admin_token_env: LLMVERIFY_ADMIN_TOKEN   # без него admin API выклю�
 
 thresholds:
   tokenizer_min_match: 1.0
+  tokenizer_min_probes: 5
   template_overhead_warn: 0
   logprob_top1_tolerance: 0.05
-  logprob_kl_factor: 5.0
-  logprob_kl_floor: 0.01
+  logprob_js_factor: 5.0
+  logprob_js_floor: 0.02
   logprob_min_jaccard: 0.6
+  logprob_min_probes: 5
   mmd_alpha: 0.01
   mmd_permutations: 1000
+  mmd_min_groups: 2
+  mmd_min_samples: 8
+  min_probe_coverage: 0.8
   behavior_min_similarity: 0.3
   latency_tps_ratio_warn: 1.8
 

@@ -7,7 +7,7 @@
 - `llmverify/client.py` — httpx-клиент OpenAI-compatible API (ретраи, стрим)
 - `llmverify/probes.py`, `llmverify/suites/default.yaml` — набор проб и хеши проб
 - `llmverify/collector.py` — сбор отпечатка
-- `llmverify/stats.py` — KL, char-ngram признаки, MMD-тест
+- `llmverify/stats.py` — JS для top-k logprobs, char-ngram признаки, MMD-тест
 - `llmverify/compare.py` — проверки, вердикт, identify, вывод
 - `llmverify/service.py` — FastAPI: планировщик, метрики, API, прокси
 - `tests/fake_provider.py` — фейковый провайдер для тестов

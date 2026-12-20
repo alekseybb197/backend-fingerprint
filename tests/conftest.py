@@ -49,8 +49,10 @@ def fake_http(seed: int = 0) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_fake_app(seed)), timeout=30)
 
 
-def collect_sync(model: str, suite: Suite, *, label: str, seed: int, trusted: bool = False):
+def collect_sync(model: str, suite: Suite, *, label: str, seed: int, trusted: bool = False,
+                 extra_body: dict | None = None):
     async def go():
-        async with ChatClient(FAKE_BASE, model, "k", http=fake_http(seed), own_http=True) as c:
+        async with ChatClient(FAKE_BASE, model, "k", http=fake_http(seed), own_http=True,
+                              extra_body=extra_body) as c:
             return await collect(c, suite, label=label, trusted=trusted, rng=random.Random(seed))
     return asyncio.run(go())
