@@ -157,6 +157,8 @@ async def scan(
 
     items = [ScanItem(spec=s) for s in specs]
     existing = {fp.label for fp in library.items.values()}
+    if parallel > 1 and len(specs) > 1:
+        log.warning("Параллельный scan: замеры латентности могут влиять друг на друга")
     sem = asyncio.Semaphore(max(1, parallel))
 
     async def run(item: ScanItem) -> None:
@@ -212,8 +214,8 @@ def select_reference(fp: Fingerprint, spec: ModelSpec, library: Library) -> tupl
     - иначе → ближайший доверенный эталон (идентификация неизвестной модели).
     """
     if spec.reference:
-        ref = library.resolve(spec.reference)
-        if ref is None or not ref.trusted:
+        ref = library.resolve_trusted(spec.reference)
+        if ref is None:
             return None, f"эталон {spec.reference!r} не найден среди доверенных"
         return ref, None
     if fp.trusted:
@@ -312,7 +314,7 @@ def render_scan(items: list[ScanItem]) -> str:
             for k, r in enumerate(it.nearest, 1):
                 comp = " ".join(f"{a}={b}" for a, b in r["components"].items())
                 mark = "" if r["trusted"] else " (untrusted)"
-                lines.append(f"      {k}. d={r['distance']:.4f}  {r['label']}{mark}  [{comp}]")
+                lines.append(f"      {k}. d={r['distance']:.4f}  {r['label']}{mark}  [{comp}] — {r['similarity']['band']}")
         else:
             lines.append("    ближайшие: библиотека пуста или нет общих проб")
         if it.report:

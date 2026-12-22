@@ -50,7 +50,7 @@ def _progress(msg: str) -> None:
 
 # --- команды ----------------------------------------------------------------
 
-async def _collect(a: argparse.Namespace) -> int:
+def _endpoint_args(a: argparse.Namespace):
     try:
         suite = load_suite(a.suite).subset(a.probe_fraction, random.Random(secrets.randbits(64)))
     except (ValueError, FileNotFoundError) as e:
@@ -64,6 +64,11 @@ async def _collect(a: argparse.Namespace) -> int:
         raise CLIError(f"--extra-body: невалидный JSON: {e}") from None
     if extra is not None and not isinstance(extra, dict):
         raise CLIError("--extra-body должен быть JSON-объектом")
+    return suite, api_key, extra
+
+
+async def _collect(a: argparse.Namespace) -> int:
+    suite, api_key, extra = _endpoint_args(a)
     async with ChatClient(a.base_url, a.model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
         fp = await collect(client, suite, label=a.label, trusted=a.trusted, concurrency=a.concurrency)
     out = Path(a.out) if a.out else Path(f"{fp.id}.json")
@@ -73,7 +78,7 @@ async def _collect(a: argparse.Namespace) -> int:
     print(f"отпечаток: {out}")
     print(f"  logprobs={fp.capabilities.get('logprobs')} tok={len(fp.tokenizer_deltas)} "
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
-          f"latency_runs={len(fp.latency.tps)} errors={len(fp.errors)}")
+          f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
     for n in fp.notices:
         print(f"  · {n}", file=sys.stderr)
     for e in fp.errors[:5]:
@@ -102,7 +107,7 @@ def _match(a: argparse.Namespace) -> int:
         print("библиотека пуста или нет общих проб")
     for i, r in enumerate(ranking[: a.top], 1):
         comp = " ".join(f"{k}={v}" for k, v in r["components"].items())
-        print(f"{i:>2}. d={r['distance']:.4f}  {r['label']}  [{comp}]{'' if r['trusted'] else '  (untrusted)'}")
+        print(f"{i:>2}. d={r['distance']:.4f}  {r['label']}  [{comp}] — {r['similarity']['band']}{'' if r['trusted'] else '  (untrusted)'}")
     return 0
 
 
@@ -174,6 +179,54 @@ def _library_matrix(a: argparse.Namespace) -> int:
     return 0
 
 
+async def _stability(a: argparse.Namespace) -> int:
+    from backend_fingerprint.stability import summarize
+
+    if not 2 <= a.runs <= 50 or not 0 <= a.threshold <= 1:
+        raise CLIError("--runs: от 2 до 50; --threshold: от 0 до 1")
+    suite, api_key, extra = _endpoint_args(a)
+    suite.latency = None
+    if not any((suite.tokenizer, suite.logprobs, suite.sampling)):
+        raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
+    async with ChatClient(a.base_url, a.model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
+        fps = [await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency)
+               for i in range(a.runs)]
+    result = summarize(fps, a.threshold)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return {"stable": 0, "unstable": 3, "inconclusive": 4}[result["verdict"]]
+
+
+def _calibrate(a: argparse.Namespace) -> int:
+    from backend_fingerprint.stability import summarize
+
+    if not 0 <= a.margin <= 1:
+        raise CLIError("--margin: от 0 до 1")
+    fps = sorted((fp for fp in Library.load_dir(a.library).items.values() if fp.label == a.label and fp.trusted),
+                 key=lambda fp: (fp.created_at, fp.id))
+    if len(fps) < 3:
+        raise CLIError("нужны хотя бы три доверенных снимка одной метки")
+    result = summarize(fps, 1.0, margin=a.margin)
+    result.pop("verdict")
+    result.pop("threshold")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["suggested_threshold"] is not None else 4
+
+
+def _fingerprint_show(a: argparse.Namespace) -> int:
+    fp = _load_fp(a.ref, a.library)
+    result = fp.model_dump(include={"id", "label", "schema_version", "trusted", "created_at", "endpoint",
+                                    "capabilities", "planned_probes", "collection", "errors", "notices"})
+    result["probe_counts"] = {"tok": len(fp.tokenizer_deltas), "lp": len(fp.logprobs),
+                              "smp": len(fp.samples), "beh": len(fp.behavior), "lat": len(fp.latency.ttft_ms),
+                              **{kind: len(values) for kind, values in fp.diagnostics.items()}}
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        for key, value in result.items():
+            print(f"{key}: {value}")
+    return 0
+
+
 def _suites(_: argparse.Namespace) -> int:
     for name in builtin_suites():
         print(name)
@@ -200,20 +253,40 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--library", default=DEFAULT_LIBRARY,
                         help="каталог библиотеки отпечатков (по умолчанию $BACKEND_FINGERPRINT_LIBRARY или ./fingerprints)")
 
+    def endpoint_args(sp: argparse.ArgumentParser, fraction: float) -> None:
+        sp.add_argument("--base-url", required=True, help="адрес OpenAI-совместимого API")
+        sp.add_argument("--model", required=True)
+        sp.add_argument("--api-key-env", help="имя переменной окружения с ключом")
+        sp.add_argument("--suite", default="default", help="путь к YAML или имя встроенного набора")
+        sp.add_argument("--concurrency", type=int, default=4)
+        sp.add_argument("--probe-fraction", type=float, default=fraction)
+        sp.add_argument("--timeout", type=float, default=120.0)
+        sp.add_argument("--extra-body", help="JSON-объект дополнительных параметров запроса")
+
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
-    c.add_argument("--base-url", required=True, help="напр. https://api.provider.com/v1")
-    c.add_argument("--model", required=True)
-    c.add_argument("--api-key-env", help="имя переменной окружения с ключом (ключ в аргументах не принимается)")
-    c.add_argument("--suite", default="default", help="путь к YAML или имя встроенного набора")
-    c.add_argument("--label", required=True, help="метка модели, напр. qwen2.5-coder-32b@bf16")
+    endpoint_args(c, 1.0)
+    c.add_argument("--label", required=True, help="метка модели")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
     c.add_argument("--out", help="файл или каталог")
-    c.add_argument("--concurrency", type=int, default=4)
-    c.add_argument("--probe-fraction", type=float, default=1.0)
-    c.add_argument("--timeout", type=float, default=120.0)
-    c.add_argument("--extra-body", help='JSON, добавляемый в каждый запрос, напр. \'{"chat_template_kwargs":{"enable_thinking":false}}\'')
 
-    k = sub.add_parser("compare", help="сравнить кандидата с эталоном (файлы, id или label)")
+    st = sub.add_parser("stability", help="измерить разброс серии снимков одного эндпоинта")
+    endpoint_args(st, 0.5)
+    st.add_argument("--runs", type=int, default=5)
+    st.add_argument("--threshold", type=float, default=0.1)
+
+    ca = sub.add_parser("calibrate", help="оценить межснимочный разброс доверенных снимков")
+    ca.add_argument("label")
+    ca.add_argument("--margin", type=float, default=0.02)
+    lib_arg(ca)
+
+    fp = sub.add_parser("fingerprint", help="инспекция отпечатка")
+    fs = fp.add_subparsers(dest="fcmd", required=True).add_parser("show", help="показать сводку")
+    fs.add_argument("ref", help="файл, id или label")
+    fs.add_argument("--json", action="store_true")
+    lib_arg(fs)
+
+    exit_help = "Коды выхода: 0 pass, 1 ошибка, 2 fail, 3 warn, 4 inconclusive."
+    k = sub.add_parser("compare", help="сравнить кандидата с эталоном (файлы, id или label)", epilog=exit_help)
     k.add_argument("candidate")
     k.add_argument("reference")
     k.add_argument("--thresholds", help="YAML с порогами")
@@ -260,7 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     fmt.add_argument("--csv", action="store_true")
     fmt.add_argument("--json", action="store_true")
     lib_arg(lx)
-    lc = lsub.add_parser("compare", help="полное сравнение двух отпечатков библиотеки")
+    lc = lsub.add_parser("compare", help="полное сравнение двух отпечатков библиотеки", epilog=exit_help)
     lc.add_argument("candidate")
     lc.add_argument("reference")
     lc.add_argument("--thresholds")
@@ -285,6 +358,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "collect":
             return asyncio.run(_collect(a))
+        if a.cmd == "stability":
+            return asyncio.run(_stability(a))
+        if a.cmd == "calibrate":
+            return _calibrate(a)
+        if a.cmd == "fingerprint":
+            return _fingerprint_show(a)
         if a.cmd == "compare":
             return _compare_cmd(a.candidate, a.reference, a)
         if a.cmd == "identify":

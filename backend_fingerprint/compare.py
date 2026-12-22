@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from backend_fingerprint import stats
 from backend_fingerprint.fingerprint import Fingerprint, Library, utcnow
+from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS
 
 Status = Literal["pass", "warn", "fail", "skip"]
 Verdict = Literal["pass", "warn", "fail", "inconclusive"]
@@ -117,6 +118,11 @@ def check_tokenizer(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResu
                        detail="usage согласован с эталонным токенизатором (не является доказательством)")
 
 
+def _logprob_noise(fp: Fingerprint, ids: list[str]) -> float:
+    distances = [stats.topk_js(a, b)[0] for i in ids for a, b in combinations(fp.logprobs[i], 2)]
+    return float(np.quantile(distances, 0.9)) if distances else 0.0
+
+
 def check_logprobs(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult:
     c_has, r_has = c.capabilities.get("logprobs", False), r.capabilities.get("logprobs", False)
     if r_has and not c_has:
@@ -133,14 +139,13 @@ def check_logprobs(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResul
 
     # Внутриснимочный шум эталона. Для межснимочного drift нужны отдельные
     # доверенные снимки; повторы одного collect его не измеряют.
-    noise_js: list[float] = []
     self_top1: list[bool] = []
     for i in ids:
         reps = r.logprobs[i]
         if len(reps) >= 2:
-            noise_js.extend(stats.topk_js(a, b)[0] for a, b in combinations(reps, 2))
             self_top1.append(len({stats.top1(x) for x in reps}) == 1)
-    noise = float(np.quantile(noise_js, 0.9)) if noise_js else 0.0
+    noise = _logprob_noise(r, ids)
+    candidate_noise = _logprob_noise(c, ids)
     ref_self_top1 = float(np.mean(self_top1)) if self_top1 else 1.0
 
     per_js, per_j, agree = [], [], []
@@ -159,7 +164,7 @@ def check_logprobs(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResul
         "probes": len(ids), "coverage": _r(coverage), "top1_agreement": _r(top1),
         "reference_self_top1": _r(ref_self_top1), "js_median": _r(js_med, 6),
         "js_q90": _r(js_q90, 6), "js_limit": _r(js_limit, 6), "noise_js_q90": _r(noise, 6),
-        "jaccard_median": _r(j_med),
+        "candidate_noise_js_q90": _r(candidate_noise, 6), "jaccard_median": _r(j_med),
         "worst_probes": [i for _, i in sorted(zip(per_js, ids), reverse=True)[:5]],
     }
     problems = []
@@ -205,11 +210,15 @@ def check_mmd(c: Fingerprint, r: Fingerprint, th: Thresholds, rng: np.random.Gen
                        detail=f"отличие не обнаружено (p={res['p_value']:.3g}); это не доказательство равенства")
 
 
+def _behavior_similarity(a: list[str], b: list[str]) -> float:
+    return min(1.0, median(1.0 if x == y else stats.cosine_texts(x, y) for x in a for y in b))
+
+
 def check_behavior(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult:
     ids = [i for i in _common(c, r, "beh") if c.behavior.get(i) and r.behavior.get(i)]
     if not ids:
         return CheckResult(name="behavior", status="skip", detail="нет общих поведенческих проб")
-    sims = {i: stats.cosine_texts(c.behavior[i][0], r.behavior[i][0]) for i in ids}
+    sims = {i: _behavior_similarity(c.behavior[i], r.behavior[i]) for i in ids}
     med = float(np.median(list(sims.values())))
     samples = {i: {"candidate": c.behavior[i][0][:160], "reference": r.behavior[i][0][:160]}
                for i in ids if i in ("self_id", "cutoff", "template_echo")}
@@ -221,12 +230,17 @@ def check_behavior(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResul
 
 
 def check_latency(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult:
-    if not (c.latency.tps and r.latency.tps):
+    if not any(fp.latency.ttft_ms or fp.latency.tps for fp in (c, r)):
         return CheckResult(name="latency", status="skip", detail="нет замеров латентности")
+    if not _common(c, r, "lat"):
+        return CheckResult(name="latency", status="skip", detail="разные пробы латентности")
+    if not all(fp.latency.tps and fp.latency.tps_source == "usage" for fp in (c, r)):
+        return CheckResult(name="latency", status="skip", detail="нет сопоставимых замеров в токенах/с")
     ratio = median(c.latency.tps) / max(median(r.latency.tps), 1e-6)
     metrics = {"tps_ratio": _r(ratio, 3), "candidate_tps_median": median(c.latency.tps),
                "reference_tps_median": median(r.latency.tps),
-               "candidate_ttft_ms_median": median(c.latency.ttft_ms), "reference_ttft_ms_median": median(r.latency.ttft_ms)}
+               "candidate_ttft_ms_median": _r(median(c.latency.ttft_ms) if c.latency.ttft_ms else None),
+               "reference_ttft_ms_median": _r(median(r.latency.ttft_ms) if r.latency.ttft_ms else None)}
     if ratio > th.latency_tps_ratio_warn:
         return CheckResult(name="latency", status="warn", metrics=metrics,
                            detail=f"генерация в {ratio:.1f}× быстрее эталона — возможно, модель меньше "
@@ -296,6 +310,18 @@ def check_endpoint_metadata(c: Fingerprint, r: Fingerprint) -> CheckResult:
     return CheckResult(name="endpoint_metadata", status="pass", metrics=metrics, detail=detail)
 
 
+def check_diagnostics(c: Fingerprint, r: Fingerprint, name: str, kind: str) -> CheckResult:
+    a, b = c.diagnostics.get(kind, {}), r.diagnostics.get(kind, {})
+    ids = [i for i in _common(c, r, kind) if a.get(i) and b.get(i)]
+    if not ids:
+        return CheckResult(name=name, status="skip", detail="нет общих диагностических проб")
+    match = {i: median(x == y for x in a[i] for y in b[i]) for i in ids}
+    mismatches = [i for i, value in match.items() if value < 1]
+    return CheckResult(name=name, status="warn" if mismatches else "pass",
+                       detail="диагностические ответы различаются" if mismatches else "диагностические ответы совпадают",
+                       metrics={"probes": len(ids), "different_probes": mismatches})
+
+
 # --- итог ---------------------------------------------------------------
 
 def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
@@ -310,8 +336,12 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
         check_behavior(c, r, th),
         check_latency(c, r, th),
         check_endpoint_metadata(c, r),
+        *(check_diagnostics(c, r, name, kind) for name, kind in DIAGNOSTIC_SECTIONS.items()),
     ]
     warnings: list[str] = []
+    lp = next(x for x in checks if x.name == "logprobs")
+    if lp.status == "skip":
+        warnings.append(f"проверка logprobs пропущена: {lp.detail}")
     if not r.trusted:
         warnings.append("эталон не помечен как trusted")
     if c.errors:
@@ -359,7 +389,8 @@ def fingerprint_distance(a: Fingerprint, b: Fingerprint) -> tuple[float, dict[st
     lp_ids = [i for i in _common(a, b, "lp") if a.logprobs.get(i) and b.logprobs.get(i)]
     if lp_ids:
         agree = np.mean([stats.majority_top1(a.logprobs[i]) == stats.majority_top1(b.logprobs[i]) for i in lp_ids])
-        jac = np.median([stats.topk_js(a.logprobs[i][0], b.logprobs[i][0])[1] for i in lp_ids])
+        jac = median(median(stats.topk_js(x, y)[1] for x in a.logprobs[i] for y in b.logprobs[i])
+                     for i in lp_ids)
         comp["logprobs"] = float(0.5 * (1 - agree) + 0.5 * (1 - jac))
     smp_ids = [i for i in _common(a, b, "smp") if a.samples.get(i) and b.samples.get(i)]
     if smp_ids:
@@ -368,11 +399,26 @@ def fingerprint_distance(a: Fingerprint, b: Fingerprint) -> tuple[float, dict[st
             comp["samples"] = float(1 - max(sim, 0.0))
     beh_ids = [i for i in _common(a, b, "beh") if a.behavior.get(i) and b.behavior.get(i)]
     if beh_ids:
-        comp["behavior"] = float(1 - np.median([stats.cosine_texts(a.behavior[i][0], b.behavior[i][0]) for i in beh_ids]))
+        comp["behavior"] = float(1 - np.median([_behavior_similarity(a.behavior[i], b.behavior[i]) for i in beh_ids]))
     if not comp:
         return None
     w = sum(WEIGHTS[k] for k in comp)
     return sum(WEIGHTS[k] * v for k, v in comp.items()) / w, comp
+
+
+def similarity_band(distance: float, components: dict[str, float]) -> dict[str, Any]:
+    """Описывает наблюдаемое сходство, не оценивая вероятность совпадения модели."""
+    hard = sorted({"tokenizer", "logprobs", "samples"} & components.keys())
+    disagreement = max((components[k] for k in hard), default=0.0)
+    if not hard:
+        band = "недостаточно сигналов"
+    elif distance <= 0.05 and disagreement <= 0.10 and len(hard) >= 2:
+        band = "высокое сходство"
+    elif distance <= 0.35 and disagreement <= 0.35:
+        band = "частичное сходство"
+    else:
+        band = "заметные различия"
+    return {"band": band, "hard_components": hard}
 
 
 def identify(c: Fingerprint, library: Library, *, exclude_ids: set[str] | None = None) -> list[dict[str, Any]]:
@@ -387,8 +433,12 @@ def identify(c: Fingerprint, library: Library, *, exclude_ids: set[str] | None =
             continue
         dist, comp = res
         out.append({"reference_id": r.id, "label": r.label, "trusted": r.trusted, "created_at": r.created_at,
-                    "distance": round(dist, 4), "components": {k: round(v, 4) for k, v in comp.items()}})
-    return sorted(out, key=lambda x: x["distance"])
+                    "distance": dist, "components": {k: round(v, 4) for k, v in comp.items()},
+                    "similarity": similarity_band(dist, comp)})
+    out.sort(key=lambda x: x["distance"])
+    for row in out:
+        row["distance"] = round(row["distance"], 4)
+    return out
 
 
 # --- вывод для человека -------------------------------------------------

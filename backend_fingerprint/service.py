@@ -89,6 +89,8 @@ class ProxyConfig(BaseModel):
     client_token_env: str | None = None
     sample_rate: float = Field(0.05, ge=0.0, le=1.0)
     hf_tokenizer: str | None = None  # напр. "Qwen/Qwen2.5-Coder-32B-Instruct"; нужен пакет transformers
+    hf_local_files_only: bool = False
+    hf_load_timeout_s: float = Field(30.0, gt=0, allow_inf_nan=False)
     template_overhead: int = 0  # поправка: сколько токенов провайдер добавляет сверх локального chat template
     timeout_s: float = 600.0
 
@@ -104,6 +106,7 @@ class ProxyConfig(BaseModel):
 class ServiceConfig(BaseModel):
     library_dir: str = "fingerprints"
     reports_dir: str = "reports"
+    max_reports_per_target: int | None = Field(None, ge=1)
     admin_token_env: str | None = None
     thresholds: Thresholds = Field(default_factory=Thresholds)
     targets: list[TargetConfig] = Field(default_factory=list)
@@ -216,13 +219,13 @@ class SSEUsageExtractor:
             self.usage = usage
 
 
-def hf_token_counter(model_id: str) -> TokenCounter | None:
+def hf_token_counter(model_id: str, *, local_files_only: bool = False) -> TokenCounter | None:
     try:
         from transformers import AutoTokenizer  # type: ignore
     except ImportError:
         log.warning("transformers не установлен — проверка токенов в прокси отключена")
         return None
-    tok = AutoTokenizer.from_pretrained(model_id)
+    tok = AutoTokenizer.from_pretrained(model_id, local_files_only=local_files_only)
 
     def count(messages: list[dict[str, Any]]) -> int:
         return len(tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True))
@@ -267,11 +270,9 @@ class ServiceState:
         t = self.targets[name]
         async with self.locks[name]:
             self.metrics.last_attempt.labels(name).set_to_current_time()
-            ref = self.library.resolve(t.reference)
+            ref = self.library.resolve_trusted(t.reference)
             if ref is None:
-                raise LookupError(f"эталон {t.reference!r} не найден в библиотеке")
-            if not ref.trusted:
-                raise LookupError(f"эталон {ref.id!r} не помечен как trusted")
+                raise LookupError(f"доверенный эталон {t.reference!r} не найден в библиотеке")
             rng = random.Random(secrets.randbits(64))
             suite = self.suite(t.suite).subset(t.probe_fraction, rng)
             api_key = os.environ.get(t.api_key_env) if t.api_key_env else None
@@ -291,6 +292,7 @@ class ServiceState:
             report_tmp = report_path.with_suffix(report_path.suffix + ".tmp")
             report_tmp.write_text(rep.model_dump_json(indent=2), encoding="utf-8")
             report_tmp.replace(report_path)
+            self._prune_reports(out, report_path)
             self._consecutive_failures[name] = (
                 self._consecutive_failures[name] + 1 if rep.verdict == "fail" else 0
             )
@@ -301,10 +303,30 @@ class ServiceState:
             log.info("аудит %s: %s", name, rep.verdict)
             return rep
 
+    def _prune_reports(self, directory: Path, current: Path) -> None:
+        limit = self.cfg.max_reports_per_target
+        if limit is None:
+            return
+        try:
+            if directory.is_symlink() or not directory.resolve().is_relative_to(self.reports_dir):
+                return
+            pairs = []
+            for report in directory.glob("*.report.json"):
+                if report == current or not re.fullmatch(r"audit-[A-Za-z0-9_.-]+-\d{8}T\d{6}Z-[0-9a-f]{6}\.report\.json", report.name):
+                    continue
+                snapshot = report.with_name(report.name.removesuffix(".report.json") + ".fingerprint.json")
+                if not (report.is_symlink() or snapshot.is_symlink()) and report.is_file() and snapshot.is_file():
+                    pairs.append((report.stat().st_mtime_ns, report, snapshot))
+            for _, report, snapshot in sorted(pairs, reverse=True)[limit - 1:]:
+                report.unlink(missing_ok=True)
+                snapshot.unlink(missing_ok=True)
+        except OSError:
+            log.exception("Не удалось применить лимит хранения отчётов в %s", directory)
+
     async def _loop(self, t: TargetConfig) -> None:
         # Первый запуск со случайной задержкой, дальше интервал ± jitter (криптостойкий ГСЧ,
         # чтобы провайдер не мог предсказать момент проверки).
-        await asyncio.sleep(self._sr.uniform(0, t.interval * max(t.jitter, 0.05)))
+        await asyncio.sleep(self._sr.uniform(0, min(300, t.interval * t.jitter)))
         while True:
             try:
                 await self.run_audit(t.name)
@@ -344,7 +366,11 @@ class ServiceState:
             if not self._token_counter_loaded:
                 if self.cfg.proxy.hf_tokenizer:
                     try:
-                        self._token_counter = await asyncio.to_thread(hf_token_counter, self.cfg.proxy.hf_tokenizer)
+                        options = {"local_files_only": True} if self.cfg.proxy.hf_local_files_only else {}
+                        self._token_counter = await asyncio.wait_for(
+                            asyncio.to_thread(hf_token_counter, self.cfg.proxy.hf_tokenizer, **options),
+                            timeout=self.cfg.proxy.hf_load_timeout_s,
+                        )
                     except Exception:
                         log.exception("не удалось загрузить токенизатор %s — проверка токенов отключена",
                                       self.cfg.proxy.hf_tokenizer)

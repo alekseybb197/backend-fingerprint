@@ -21,6 +21,7 @@ class EndpointInfo(BaseModel):
 
 
 class LatencyStats(BaseModel):
+    tps_source: str | None = None  # у старых снимков источник не подтверждён
     ttft_ms: list[float] = Field(default_factory=list)
     tps: list[float] = Field(default_factory=list)
     total_ms: list[float] = Field(default_factory=list)
@@ -51,6 +52,7 @@ class Fingerprint(BaseModel):
     logprobs: dict[str, list[dict[str, float]]] = Field(default_factory=dict)
     samples: dict[str, list[str]] = Field(default_factory=dict)
     behavior: dict[str, list[str]] = Field(default_factory=dict)
+    diagnostics: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
     latency: LatencyStats = Field(default_factory=LatencyStats)
     errors: list[str] = Field(default_factory=list)
     # Служебные заметки сбора (например, «провайдер не поддерживает logprobs»).
@@ -111,6 +113,11 @@ class Library:
             return self.items[ref]
         cands = [fp for fp in self.items.values() if fp.label == ref and fp.trusted]
         return max(cands, key=lambda f: f.created_at) if cands else None
+
+    def resolve_trusted(self, ref: str) -> Fingerprint | None:
+        """Точный доверенный id или последний доверенный снимок с заданной меткой."""
+        fp = self.resolve(ref)
+        return fp if fp is not None and fp.trusted else None
 
     def find(self, ref: str) -> Fingerprint | None:
         """Точный id или самый свежий отпечаток с таким label (независимо от trusted)."""
