@@ -1,7 +1,7 @@
-"""Точка входа для PyInstaller: вне пакета, чтобы llmverify импортировался как обычный пакет."""
+"""Точка входа для PyInstaller: вне пакета, чтобы backend_fingerprint импортировался как обычный пакет."""
 import multiprocessing
 
-from llmverify.cli import main
+from backend_fingerprint.cli import main
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()

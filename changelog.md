@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0 — 2026-12-21
+
+- Проект переименован в `backend-fingerprint`: Python-пакет `backend_fingerprint`, CLI и бинарник
+  `backend-fingerprint` (spec `packaging/backend-fingerprint.spec`), метрики `backend_fingerprint_*`,
+  env-переменные `BACKEND_FINGERPRINT_*`, имя группы алертов `backend-fingerprint`.
+- Подготовлено окружение: каталоги `tmp/` и `venv/`; `.gitignore` игнорирует служебное содержимое `.claude/`
+  (кроме настроек, команд и агентов проекта).
+- Уточнены политики в `CLAUDE.md` (расположение временных данных, cwd, venv, язык, changelog).
+
+- ADR-0004: сравнение учитывает все реплики logprobs и behavior с одинаковым весом проб;
+  шум кандидата виден в отчёте, но не ослабляет порог JS. Повторы behavior (три в `default`)
+  и logprobs сохраняются отдельно от хешей проб.
+- Добавлены команды `stability`, `calibrate`, `fingerprint show`, оценки сходства в `identify`/`scan`
+  и опциональный набор `diagnostics` для проверки ответов на факты, характерных ошибок и возможностей API.
+- Скорость сравнивается только по подтверждённым токенам/с для совпадающей пробы; параллельный `scan`
+  предупреждает о конкуренции. Отчёт поясняет пропуск logprobs. Документированы коды выхода.
+- Первый аудит стартует не позднее пяти минут; у загрузки HF-токенизатора ограничено ожидание
+  и доступен режим локальных файлов. Опциональный лимит хранит пары отчёт–отпечаток.
+
 ## 0.3.0 — 2026-12-19
 
 - ADR-0003: пакетный сбор, сопоставление с библиотекой, исправления 0.2.0, бинарная сборка.
@@ -17,9 +36,9 @@
 - Исправлено: streaming-прокси терял `usage` в последнем SSE event без завершающей пустой строки.
 - Исправлено: HF-токенизатор прокси загружался синхронно в event loop — теперь в потоке под блокировкой.
 - Исправлено: gauge пропущенной проверки сохранял значение прошлого аудита — теперь NaN.
-- Исправлено: `llmverify_audit_last_timestamp` и `consecutive_failures` инициализируются при старте,
-  алерт `LLMVerifyAuditsStale` срабатывает, даже если аудиты падают с запуска; добавлен `LLMVerifyAuditErrors`.
-- Сборка PyInstaller onefile: `packaging/llmverify.spec`, `scripts/build.sh`, `packaging/Dockerfile.build`
+- Исправлено: `backend_fingerprint_audit_last_timestamp` и `consecutive_failures` инициализируются при старте,
+  алерт `BackendFingerprintAuditsStale` срабатывает, даже если аудиты падают с запуска; добавлен `BackendFingerprintAuditErrors`.
+- Сборка PyInstaller onefile: `packaging/backend-fingerprint.spec`, `scripts/build.sh`, `packaging/Dockerfile.build`
   (glibc 2.31) для переносимого бинарника.
 - Зависимости разделены: `requirements-runtime.txt` (Docker, бинарник), `requirements-build.txt`;
   `requirements.txt` — полный freeze venv. Dockerfile ставит только рабочие зависимости.
@@ -33,7 +52,7 @@
 - Несовпадение top-1 на near-ties больше не даёт самостоятельный `FAIL`; учитываются медиана и 90-й процентиль JS.
 - `schema_version=2`: план сбора, хеш `extra_body`, параметры коллектора и диагностические метаданные endpoint.
 - Добавлены минимальное покрытие и число проб; неполный снимок и недоверенный эталон не дают молчаливый `pass`.
-- Сервис отклоняет недоверенные эталоны и экспортирует `llmverify_audit_consecutive_failures`.
+- Сервис отклоняет недоверенные эталоны и экспортирует `backend_fingerprint_audit_consecutive_failures`.
 - Критический алерт требует два завершённых `FAIL` подряд вместо удержания прежнего значения gauge.
 - Streaming-прокси теперь извлекает `usage` из SSE и проверяет `prompt_tokens` без буферизации текста.
 - Добавлены регрессионные тесты top-k, request context, неполного сбора, доверия эталону, повторных `FAIL` и SSE.
@@ -42,7 +61,7 @@
 ## 0.1.0 — 2026-12-18
 
 - ADR-0001: методика многослойных отпечатков (tokenizer, template overhead, logprobs, MMD, behavior, latency).
-- Набор проб по умолчанию `llmverify/suites/default.yaml`: 16 tokenizer, 20 logprobs, 8 sampling, 10 behavior, latency.
+- Набор проб по умолчанию `backend_fingerprint/suites/default.yaml`: 16 tokenizer, 20 logprobs, 8 sampling, 10 behavior, latency.
 - `collect`: асинхронный сбор отпечатка с OpenAI-совместимого API; перемешанный порядок проб, подмножество проб.
 - `compare`: проверки с вердиктом pass/warn/fail/inconclusive; порог logprobs от шумового пола эталона; MMD-тест со стратифицированными перестановками.
 - `identify`: ранжирование эталонов библиотеки по взвешенному расстоянию.

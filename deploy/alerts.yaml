@@ -1,10 +1,10 @@
 groups:
-  - name: llmverify
+  - name: backend-fingerprint
     rules:
       # Счётчик увеличивается только после нового завершённого FAIL. Удержание старого
       # gauge между аудитами само по себе алерт не усиливает.
       - alert: LLMModelSubstitutionSuspected
-        expr: llmverify_audit_consecutive_failures >= 2
+        expr: backend_fingerprint_audit_consecutive_failures >= 2
         labels: {severity: critical}
         annotations:
           summary: "Повторное несоответствие модели у {{ $labels.target }}"
@@ -12,20 +12,20 @@ groups:
 
       # usage контролируется провайдером: это сигнал расследования, не доказательство.
       - alert: LLMTokenizerMismatch
-        expr: llmverify_check_status{check="tokenizer"} == 2
+        expr: backend_fingerprint_check_status{check="tokenizer"} == 2
         labels: {severity: warning}
         annotations:
           summary: "usage несовместим с эталонным токенизатором у {{ $labels.target }}"
 
       - alert: LLMHiddenSystemPrompt
-        expr: llmverify_template_overhead_delta != 0
+        expr: backend_fingerprint_template_overhead_delta != 0
         for: 1h
         labels: {severity: warning}
         annotations:
           summary: "Провайдер {{ $labels.target }} добавляет {{ $value }} скрытых токенов к запросам"
 
       - alert: LLMProxyTokenMismatch
-        expr: rate(llmverify_proxy_token_mismatch_total[1h]) / rate(llmverify_proxy_prompt_token_delta_count[1h]) > 0.2
+        expr: rate(backend_fingerprint_proxy_token_mismatch_total[1h]) / rate(backend_fingerprint_proxy_prompt_token_delta_count[1h]) > 0.2
         for: 30m
         labels: {severity: warning}
         annotations:
@@ -33,15 +33,15 @@ groups:
 
       # last_timestamp инициализируется временем старта сервиса, поэтому алерт сработает
       # и тогда, когда ни один аудит не завершился с момента запуска.
-      - alert: LLMVerifyAuditsStale
-        expr: time() - llmverify_audit_last_timestamp > 3 * llmverify_audit_interval_seconds
+      - alert: BackendFingerprintAuditsStale
+        expr: time() - backend_fingerprint_audit_last_timestamp > 3 * backend_fingerprint_audit_interval_seconds
         labels: {severity: warning}
         annotations:
           summary: "Аудиты {{ $labels.target }} давно не завершались успешно"
 
       # Аудит падает исключением (нет эталона, недоверенный эталон, нет ключа, endpoint недоступен).
-      - alert: LLMVerifyAuditErrors
-        expr: increase(llmverify_audit_errors_total[12h]) >= 2
+      - alert: BackendFingerprintAuditErrors
+        expr: increase(backend_fingerprint_audit_errors_total[12h]) >= 2
         labels: {severity: warning}
         annotations:
           summary: "Аудиты {{ $labels.target }} завершаются ошибкой — см. логи сервиса"

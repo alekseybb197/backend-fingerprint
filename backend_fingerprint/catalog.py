@@ -22,11 +22,11 @@ import numpy as np
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from llmverify.client import ChatClient
-from llmverify.collector import collect
-from llmverify.compare import Report, Thresholds, compare, fingerprint_distance, identify
-from llmverify.fingerprint import Fingerprint, Library
-from llmverify.probes import load_suite
+from backend_fingerprint.client import ChatClient
+from backend_fingerprint.collector import collect
+from backend_fingerprint.compare import Report, Thresholds, compare, fingerprint_distance, identify
+from backend_fingerprint.fingerprint import Fingerprint, Library
+from backend_fingerprint.probes import load_suite
 
 log = logging.getLogger(__name__)
 LABEL_RE = re.compile(r"^[^\x00-\x1f]{1,120}$")
@@ -157,6 +157,8 @@ async def scan(
 
     items = [ScanItem(spec=s) for s in specs]
     existing = {fp.label for fp in library.items.values()}
+    if parallel > 1 and len(specs) > 1:
+        log.warning("Параллельный scan: замеры латентности могут влиять друг на друга")
     sem = asyncio.Semaphore(max(1, parallel))
 
     async def run(item: ScanItem) -> None:
@@ -212,8 +214,8 @@ def select_reference(fp: Fingerprint, spec: ModelSpec, library: Library) -> tupl
     - иначе → ближайший доверенный эталон (идентификация неизвестной модели).
     """
     if spec.reference:
-        ref = library.resolve(spec.reference)
-        if ref is None or not ref.trusted:
+        ref = library.resolve_trusted(spec.reference)
+        if ref is None:
             return None, f"эталон {spec.reference!r} не найден среди доверенных"
         return ref, None
     if fp.trusted:
@@ -312,7 +314,7 @@ def render_scan(items: list[ScanItem]) -> str:
             for k, r in enumerate(it.nearest, 1):
                 comp = " ".join(f"{a}={b}" for a, b in r["components"].items())
                 mark = "" if r["trusted"] else " (untrusted)"
-                lines.append(f"      {k}. d={r['distance']:.4f}  {r['label']}{mark}  [{comp}]")
+                lines.append(f"      {k}. d={r['distance']:.4f}  {r['label']}{mark}  [{comp}] — {r['similarity']['band']}")
         else:
             lines.append("    ближайшие: библиотека пуста или нет общих проб")
         if it.report:

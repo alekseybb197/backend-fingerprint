@@ -1,0 +1,32 @@
+# Дополнительная диагностика; не заменяет основной набор default.
+name: diagnostics
+version: 1
+knowledge:
+  probes:
+    - id: python_october_2024
+      prompt: "Which new minor version of Python was released in October 2024? Answer with the version only."
+      expected: ["3.13", "Python 3.13"]
+    - id: llama_3_1_size
+      prompt: "What was the largest model size in the Llama 3.1 release? Answer in billions of parameters, like 70B."
+      expected: ["405B", "405 B"]
+error_signatures:
+  probes:
+    - id: multiplication
+      prompt: "What is 1234567 times 7654321? Answer with digits only."
+      expected: ["9449772114007"]
+    - id: count_e
+      prompt: "How many letters e are in aggressiveness? Answer with a digit."
+      expected: ["3"]
+    - id: seventh_character
+      prompt: "What is the seventh character of strawberry? Answer with one letter."
+      expected: ["e"]
+    - id: reverse_deployment
+      prompt: "Reverse the string deployment. Answer with the result only."
+      expected: ["tnemyolped"]
+capabilities:
+  max_tokens: 1
+  probes:
+    - id: first_token_prime
+      prompt: "Complete the sentence: The first prime number is"
+    - id: first_token_capital
+      prompt: "Complete the sentence: The capital of France is"

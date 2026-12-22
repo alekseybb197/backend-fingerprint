@@ -9,9 +9,9 @@ import random
 import secrets
 from typing import Any
 
-from llmverify.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
-from llmverify.fingerprint import Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
-from llmverify.probes import Suite
+from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
+from backend_fingerprint.fingerprint import Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
+from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite
 
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
@@ -163,10 +163,20 @@ async def collect(
                 jobs.append(("smp", p.id, suite.messages(p.prompt), {**sp, "n": s.n}))
             else:
                 jobs.extend(("smp", p.id, suite.messages(p.prompt), sp) for _ in range(s.n))
+    if suite.logprobs:
+        fp.collection["logprob_repeats"] = suite.logprobs.repeats
     if suite.behavior:
+        fp.collection["behavior_repeats"] = suite.behavior.repeats
         bp = {"max_tokens": suite.behavior.max_tokens, "temperature": suite.behavior.temperature}
         for p in suite.behavior.probes:
-            jobs.append(("beh", p.id, suite.messages(p.prompt), bp))
+            jobs.extend(("beh", p.id, suite.messages(p.prompt), bp) for _ in range(suite.behavior.repeats))
+
+    for name, kind in DIAGNOSTIC_SECTIONS.items():
+        section = getattr(suite, name)
+        if section:
+            for p in section.probes:
+                params = {"max_tokens": section.max_tokens, "temperature": section.temperature, **p.params}
+                jobs.extend((kind, p.id, suite.messages(p.prompt), params) for _ in range(section.repeats))
 
     if lp_first:
         fp.logprobs.setdefault(lp_first[0], []).append(lp_first[1])
@@ -174,12 +184,18 @@ async def collect(
     # Перемешиваем, чтобы порядок запросов не был фиксированной сигнатурой проверки.
     rng.shuffle(jobs)
 
+    diagnostic_probes = {(kind, p.id): p for name, kind in DIAGNOSTIC_SECTIONS.items()
+                         if (section := getattr(suite, name)) for p in section.probes}
+
     async def run(job: tuple[str, str, list[dict[str, str]], dict[str, Any]]) -> None:
         kind, pid, messages, params = job
         try:
             res = await call(messages, **params)
         except APIError as e:
-            err(f"{kind}:{pid}: {e}")
+            if kind == "cap" and e.status in UNSUPPORTED_STATUSES:
+                fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append("не поддерживается")
+            else:
+                err(f"{kind}:{pid}: {e}")
             return
         if kind in ("base", "tok"):
             pt = res.usage.get("prompt_tokens")
@@ -203,6 +219,23 @@ async def collect(
             fp.samples.setdefault(pid, []).extend(choice_text(c) for c in res.choices)
         elif kind == "beh":
             fp.behavior.setdefault(pid, []).append(res.text)
+        elif (probe := diagnostic_probes.get((kind, pid))) is not None:
+            if not res.choices:
+                err(f"{kind}:{pid}: пустой список choices")
+                return
+            text = " ".join(res.text.casefold().split())
+            if probe.expected and text in {" ".join(x.casefold().split()) for x in probe.expected}:
+                text = "✓"
+            if kind == "cap" and probe.params.get("tools"):
+                msg = res.choices[0].get("message") or {}
+                text = ("tool_calls" if msg.get("tool_calls") else
+                        "function_call" if msg.get("function_call") else "нет вызова")
+            if kind == "cap" and probe.params.get("response_format"):
+                try:
+                    text = "JSON-объект" if isinstance(json.loads(res.text), dict) else "не объект"
+                except ValueError:
+                    text = "не JSON"
+            fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append(text)
 
     await asyncio.gather(*(run(j) for j in jobs))
 
@@ -227,12 +260,10 @@ async def collect(
             gen_s = max(sr.total_s - sr.ttft_s, 1e-6)
             if sr.completion_tokens is not None:
                 fp.capabilities["stream_usage"] = True
-                tokens = sr.completion_tokens
-            else:
-                tokens = sr.chunks  # приближение: ~1 токен на чанк
+                fp.latency.tps_source = "usage"
+                fp.latency.tps.append(round(max(sr.completion_tokens - 1, 0) / gen_s, 2))
             fp.latency.ttft_ms.append(round(sr.ttft_s * 1000, 2))
             fp.latency.total_ms.append(round(sr.total_s * 1000, 2))
-            fp.latency.tps.append(round(max(tokens - 1, 0) / gen_s, 2))
 
     # Оставляем в probe_hashes только пробы, по которым реально есть данные,
     # плюс служебные ключи — чтобы сравнение не принимало «пустые» пробы за общие.
@@ -242,7 +273,8 @@ async def collect(
         | {f"lp:{k}" for k in fp.logprobs}
         | {f"smp:{k}" for k in fp.samples}
         | {f"beh:{k}" for k in fp.behavior}
-        | ({"lat:latency"} if fp.latency.tps else set())
+        | {f"{kind}:{pid}" for kind, probes in fp.diagnostics.items() for pid in probes}
+        | ({"lat:latency"} if fp.latency.ttft_ms else set())
     )
     fp.probe_hashes = {k: v for k, v in fp.probe_hashes.items() if k in have}
     return fp

@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
-# Сборка одного исполняемого файла llmverify (onefile).
-# Запуск: scripts/build.sh  (или ./venv/bin/pyinstaller --clean --noconfirm packaging/llmverify.spec)
+# Сборка одного исполняемого файла backend-fingerprint (onefile).
+# Запуск: scripts/build.sh  (или ./venv/bin/pyinstaller --clean --noconfirm packaging/backend-fingerprint.spec)
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
@@ -9,14 +9,14 @@ ROOT = Path(SPECPATH).parent
 
 # uvicorn подгружает протоколы, циклы и lifespan по строковым именам — статический анализ их не видит.
 hidden = collect_submodules("uvicorn") + [
-    "llmverify.service",
-    "llmverify.catalog",
+    "backend_fingerprint.service",
+    "backend_fingerprint.catalog",
 ]
 
 a = Analysis(
     [str(ROOT / "packaging" / "entry.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "llmverify" / "suites" / "*.yaml"), "llmverify/suites")],
+    datas=[(str(ROOT / "backend_fingerprint" / "suites" / "*.yaml"), "backend_fingerprint/suites")],
     hiddenimports=hidden,
     # transformers/torch не включаем: бинарник был бы на гигабайты больше.
     # Проверка токенов в прокси-режиме в такой сборке отключается (см. README).
@@ -32,7 +32,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="llmverify",
+    name="backend-fingerprint",
     console=True,
     strip=False,
     upx=False,

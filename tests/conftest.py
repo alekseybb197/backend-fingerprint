@@ -12,9 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fake_provider import create_fake_app  # noqa: E402
-from llmverify.client import ChatClient  # noqa: E402
-from llmverify.collector import collect  # noqa: E402
-from llmverify.probes import Suite  # noqa: E402
+from backend_fingerprint.client import ChatClient  # noqa: E402
+from backend_fingerprint.collector import collect  # noqa: E402
+from backend_fingerprint.probes import Suite  # noqa: E402
 
 FAKE_BASE = "http://fake.local/v1"
 

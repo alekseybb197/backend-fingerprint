@@ -15,7 +15,8 @@ def top1(d: dict[str, float]) -> str:
 
 
 def majority_top1(reps: list[dict[str, float]]) -> str:
-    return Counter(top1(r) for r in reps).most_common(1)[0][0]
+    counts = Counter(top1(r) for r in reps)
+    return min(counts, key=lambda token: (-counts[token], token))
 
 
 def _topk_probabilities(d: dict[str, float]) -> tuple[dict[str, float], float]:

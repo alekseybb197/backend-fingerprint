@@ -6,8 +6,8 @@ import pytest
 
 from conftest import FAKE_BASE, SMALL_SUITE, collect_sync, fake_http
 from fake_provider import message_tokens
-from llmverify.probes import Suite
-from llmverify.service import ServiceConfig, create_app
+from backend_fingerprint.probes import Suite
+from backend_fingerprint.service import ServiceConfig, create_app
 
 
 @pytest.fixture
@@ -49,12 +49,12 @@ def test_audit_detects_substitution(env):
     assert r.status_code == 200, r.text
     assert r.json()["verdict"] == "fail"
     m = request(app, "GET", "/metrics").text
-    assert 'llmverify_audit_verdict{target="prov"} 2.0' in m
-    assert 'llmverify_audit_consecutive_failures{target="prov"} 1.0' in m
+    assert 'backend_fingerprint_audit_verdict{target="prov"} 2.0' in m
+    assert 'backend_fingerprint_audit_consecutive_failures{target="prov"} 1.0' in m
     r = request(app, "POST", "/api/audits/prov", headers={"Authorization": "Bearer adm"})
     assert r.json()["verdict"] == "fail"
     m = request(app, "GET", "/metrics").text
-    assert 'llmverify_audit_consecutive_failures{target="prov"} 2.0' in m
+    assert 'backend_fingerprint_audit_consecutive_failures{target="prov"} 2.0' in m
     files = request(app, "GET", "/api/reports/prov").json()
     assert files and request(app, "GET", f"/api/reports/prov/{files[0]}").status_code == 200
     assert request(app, "GET", "/api/reports/prov/..%2F..%2Fetc%2Fpasswd").status_code in (400, 404)
@@ -85,8 +85,8 @@ def test_proxy_auth_and_token_check(env):
     body["model"] = "alpha-sys"  # провайдер подмешивает скрытый промпт
     request(app, "POST", "/v1/chat/completions", json=body, headers={"Authorization": "Bearer cli"})
     m = request(app, "GET", "/metrics").text
-    assert "llmverify_proxy_token_mismatch_total 1.0" in m
-    assert "llmverify_proxy_prompt_token_delta_count 2.0" in m
+    assert "backend_fingerprint_proxy_token_mismatch_total 1.0" in m
+    assert "backend_fingerprint_proxy_prompt_token_delta_count 2.0" in m
 
 
 def test_proxy_stream(env):
@@ -96,8 +96,8 @@ def test_proxy_stream(env):
     r = request(app, "POST", "/v1/chat/completions", json=body, headers={"Authorization": "Bearer cli"})
     assert r.status_code == 200 and "[DONE]" in r.text
     m = request(app, "GET", "/metrics").text
-    assert "llmverify_proxy_prompt_token_delta_count 1.0" in m
-    assert "llmverify_proxy_token_mismatch_total 1.0" in m
+    assert "backend_fingerprint_proxy_prompt_token_delta_count 1.0" in m
+    assert "backend_fingerprint_proxy_token_mismatch_total 1.0" in m
 
 
 def test_proxy_requires_client_token_config():

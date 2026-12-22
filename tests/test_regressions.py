@@ -9,10 +9,10 @@ import pytest
 
 from conftest import SMALL_SUITE, collect_sync
 from fake_provider import message_tokens
-from llmverify import service as service_mod
-from llmverify.compare import CheckResult, Report, check_endpoint_metadata, compare
-from llmverify.probes import Suite
-from llmverify.service import Metrics, ServiceConfig, ServiceState, SSEUsageExtractor
+from backend_fingerprint import service as service_mod
+from backend_fingerprint.compare import CheckResult, Report, check_endpoint_metadata, compare
+from backend_fingerprint.probes import Suite
+from backend_fingerprint.service import Metrics, ServiceConfig, ServiceState, SSEUsageExtractor
 
 
 @pytest.fixture(scope="module")

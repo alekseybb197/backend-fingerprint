@@ -5,13 +5,13 @@ import numpy as np
 import pytest
 
 from conftest import collect_sync
-from llmverify.compare import Thresholds, check_logprobs, compare, identify
-from llmverify.fingerprint import Fingerprint, Library
+from backend_fingerprint.compare import Thresholds, check_logprobs, compare, identify
+from backend_fingerprint.fingerprint import Fingerprint, Library
 
 
 @pytest.fixture(scope="module")
 def ref_alpha():
-    from llmverify.probes import Suite
+    from backend_fingerprint.probes import Suite
     from conftest import SMALL_SUITE
     return collect_sync("alpha", Suite.model_validate(SMALL_SUITE), label="alpha@bf16", seed=1, trusted=True)
 

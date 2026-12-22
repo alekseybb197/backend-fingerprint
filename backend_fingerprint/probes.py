@@ -74,6 +74,7 @@ class SamplingSection(BaseModel):
 
 
 class BehaviorSection(BaseModel):
+    repeats: int = Field(1, ge=1, le=5)
     temperature: float = Field(0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(256, ge=1, le=4096)
     probes: list[PromptProbe]
@@ -82,6 +83,26 @@ class BehaviorSection(BaseModel):
     @classmethod
     def _check_unique(cls, v: list[Any]) -> list[Any]:
         return _unique(v)
+
+
+class DiagnosticProbe(PromptProbe):
+    expected: list[str] = Field(default_factory=list)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("params")
+    @classmethod
+    def _allowed(cls, params: dict[str, Any]) -> dict[str, Any]:
+        if set(params) - {"tools", "tool_choice", "response_format"}:
+            raise ValueError("допустимы только tools, tool_choice и response_format")
+        return params
+
+
+class DiagnosticSection(BehaviorSection):
+    max_tokens: int = Field(64, ge=1, le=4096)
+    probes: list[DiagnosticProbe]
+
+
+DIAGNOSTIC_SECTIONS = {"knowledge": "kn", "error_signatures": "es", "capabilities": "cap"}
 
 
 class LatencySection(BaseModel):
@@ -100,10 +121,13 @@ class Suite(BaseModel):
     sampling: SamplingSection | None = None
     behavior: BehaviorSection | None = None
     latency: LatencySection | None = None
+    knowledge: DiagnosticSection | None = None
+    error_signatures: DiagnosticSection | None = None
+    capabilities: DiagnosticSection | None = None
 
     @model_validator(mode="after")
     def _non_empty(self) -> "Suite":
-        if not any((self.tokenizer, self.logprobs, self.sampling, self.behavior, self.latency)):
+        if not any((self.tokenizer, self.logprobs, self.sampling, self.behavior, self.latency, self.knowledge, self.error_signatures, self.capabilities)):
             raise ValueError("suite не содержит ни одной секции")
         return self
 
@@ -143,6 +167,12 @@ class Suite(BaseModel):
             sec = self.behavior.model_dump(include={"temperature", "max_tokens"})
             for p in self.behavior.probes:
                 out[f"beh:{p.id}"] = self._hash("beh", p.prompt, sec)
+        for name, kind in DIAGNOSTIC_SECTIONS.items():
+            section = getattr(self, name)
+            if section:
+                params = section.model_dump(include={"temperature", "max_tokens"})
+                for p in section.probes:
+                    out[f"{kind}:{p.id}"] = self._hash(kind, p.prompt, {**params, **p.params, "expected": p.expected})
         if self.latency:
             out["lat:latency"] = self._hash("lat", self.latency.prompt, {"max_tokens": self.latency.max_tokens})
         return out
@@ -153,7 +183,8 @@ class Suite(BaseModel):
     # --- случайное подмножество -----------------------------------------
     def subset(self, fraction: float, rng: random.Random, min_per_section: int = 3) -> "Suite":
         """Случайная выборка проб: каждый аудит выглядит по-разному, что мешает
-        адаптивному провайдеру распознать проверку по фиксированному набору запросов."""
+        адаптивному провайдеру распознать проверку по фиксированному набору запросов.
+        Малые секции (до min_per_section проб включительно) сохраняются целиком."""
         if not 0.0 < fraction <= 1.0:
             raise ValueError("fraction должна быть в диапазоне (0, 1]")
         if fraction == 1.0:
@@ -172,13 +203,17 @@ class Suite(BaseModel):
             s.sampling.probes = pick(s.sampling.probes)
         if s.behavior:
             s.behavior.probes = pick(s.behavior.probes)
+        for name in DIAGNOSTIC_SECTIONS:
+            section = getattr(s, name)
+            if section:
+                section.probes = pick(section.probes)
         return s
 
 
 def package_dir() -> Path:
     """Каталог пакета; в сборке PyInstaller (onefile) данные распакованы в sys._MEIPASS."""
     base = getattr(sys, "_MEIPASS", None)
-    return Path(base) / "llmverify" if base else Path(__file__).parent
+    return Path(base) / "backend_fingerprint" if base else Path(__file__).parent
 
 
 BUILTIN_SUITES_DIR = package_dir() / "suites"

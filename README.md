@@ -1,5 +1,4 @@
-# llmverify
-
+# backend-fingerprint
 Сбор отпечатков (fingerprints) LLM и обнаружение подмены модели у провайдера:
 другое семейство, модель поменьше, квантизация, скрытый системный промпт.
 
@@ -29,7 +28,7 @@
 | **template overhead** | абсолютный `prompt_tokens(baseline)` | скрытый системный промпт провайдера, чужой chat template | поле контролируется провайдером |
 | **logprobs** | top-20 logprobs первого токена на 20 «размытых» промптах (×3 повтора); JS на объединении top-k + `OTHER` | другие веса, квантизация, файнтюн | трудно при пассивной подмене; активный провайдер может подделать |
 | **mmd** | 32 продолжения при T=1 на 8 промптах, двухвыборочный MMD-тест (ядро: char-3gram cosine × совпадение промпта), стратифицированные перестановки | всё вышеперечисленное, **без logprobs** | очень трудно |
-| **behavior** | ответы при T=0: самоидентификация, cutoff, эхо служебных токенов, стиль, отказы | грубая подмена; полезно для identify | легко (системным промптом) |
+| **behavior** | ответы при T=0 (×3 в `default`): самоидентификация, cutoff, эхо служебных токенов, стиль, отказы | грубая подмена; полезно для identify | легко (системным промптом) |
 | **latency** | TTFT и tokens/s (стрим) | модель сильно меньше заявленной | легко; сравнимо только при похожей инфраструктуре |
 
 Жёсткие проверки (дают `fail`): `tokenizer`, `logprobs`, `mmd`. Мягкие (максимум `warn`): `behavior`, `latency`,
@@ -67,7 +66,7 @@ python3 -m venv venv
 ./venv/bin/pip install transformers jinja2
 ```
 
-Ниже `llmverify` = `./venv/bin/python -m llmverify` или `dist/llmverify`.
+Ниже `backend-fingerprint` = `./venv/bin/python -m backend_fingerprint` или `dist/backend-fingerprint`.
 
 ## Использование
 
@@ -80,7 +79,7 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 ```
 
 ```bash
-./venv/bin/python -m llmverify collect \
+./venv/bin/python -m backend_fingerprint collect \
   --base-url http://localhost:8000/v1 --model Qwen/Qwen2.5-Coder-32B-Instruct \
   --label qwen2.5-coder-32b@bf16 --trusted --out fingerprints/
 ```
@@ -94,11 +93,11 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 
 ```bash
 export PROVIDER_KEY=...
-./venv/bin/python -m llmverify collect --base-url https://api.provider.example/v1 \
+./venv/bin/python -m backend_fingerprint collect --base-url https://api.provider.example/v1 \
   --model qwen-coder-32b --api-key-env PROVIDER_KEY --label provider-x --out tmp/provider-x.json
 
-./venv/bin/python -m llmverify compare tmp/provider-x.json fingerprints/qwen2.5-coder-32b-*.json
-./venv/bin/python -m llmverify identify tmp/provider-x.json --library fingerprints/
+./venv/bin/python -m backend_fingerprint compare tmp/provider-x.json fingerprints/qwen2.5-coder-32b-*.json
+./venv/bin/python -m backend_fingerprint identify tmp/provider-x.json --library fingerprints/
 ```
 
 Коды выхода `compare`: `0` pass, `3` warn, `2` fail, `4` inconclusive, `1` ошибка — удобно для CI/cron.
@@ -110,7 +109,7 @@ export PROVIDER_KEY=...
 
 ```bash
 export PROVIDER_X_KEY=... VENDOR_KEY=...
-llmverify scan --models models.yaml --library fingerprints --report tmp/scan.json --strict
+backend-fingerprint scan --models models.yaml --library fingerprints --report tmp/scan.json --strict
 ```
 
 Для каждой модели `scan` снимает отпечаток, кладёт его в библиотеку и показывает ближайшие отпечатки
@@ -123,29 +122,52 @@ llmverify scan --models models.yaml --library fingerprints --report tmp/scan.jso
 | ни то, ни другое | с ближайшим доверенным эталоном — «что это на самом деле» |
 
 Опции: `--only a,b` — часть моделей; `--skip-existing` — не пересобирать метки, уже лежащие в библиотеке;
-`--parallel N` — модели параллельно (по умолчанию 1, чтобы замеры латентности не мешали друг другу);
+`--parallel N` — модели параллельно (по умолчанию 1; при параллельном сборе замеры латентности могут влиять друг на друга);
 `--no-compare`; `--json`. Сбой одной модели не прерывает прогон (код выхода 1); с `--strict` любой `FAIL`
 даёт код 2 — удобно для cron/CI.
 
 Работа с библиотекой (отпечаток задаётся файлом, id или label):
 
 ```bash
-llmverify library list
-llmverify library match provider-x/cheap-unknown --trusted-only
-llmverify library matrix                     # последний снимок каждой метки; --all-snapshots, --csv, --json
-llmverify library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
+backend-fingerprint library list
+backend-fingerprint library match provider-x/cheap-unknown --trusted-only
+backend-fingerprint library matrix                     # последний снимок каждой метки; --all-snapshots, --csv, --json
+backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 ```
 
 Матрица показывает попарные расстояния (0 — неотличимы, 1 — максимально далеки): по ней видно, какие
 «разные» модели провайдеров на деле одна и та же модель, и к какому эталону каждая ближе.
-Каталог библиотеки по умолчанию — `./fingerprints` или `$LLMVERIFY_LIBRARY`.
+`identify`, `library match` и `scan` показывают оценку сходства и доступные компоненты. Эта оценка
+не является вероятностью совпадения модели. `backend-fingerprint fingerprint show <файл|id|label>`
+показывает покрытие, возможности, заметки и ошибки без вывода ответов на пробы.
+Каталог библиотеки по умолчанию — `./fingerprints` или `$BACKEND_FINGERPRINT_LIBRARY`.
 
-### 4. Сервис
+### 4. Стабильность и дополнительная диагностика
+
+```bash
+backend-fingerprint stability --base-url http://localhost:8000/v1 --model MODEL --runs 5
+backend-fingerprint calibrate REFERENCE_LABEL --library fingerprints --margin 0.02
+```
+
+`stability` повторяет одно подмножество проб без замеров латентности. Разброс выше `--threshold` (по
+умолчанию `0.1`) не доказывает смену бэкенда. Коды выхода: `0` stable, `3` unstable, `4` inconclusive,
+`1` ошибка ввода. `calibrate` без запросов к API оценивает не менее трёх доверенных снимков одной
+метки; рекомендация `q90 + margin` относится к попарному расстоянию, а не к порогам `compare`.
+Для серии используйте одинаковые параметры и полный набор проб при сборе эталонов.
+
+`probe_fraction` сохраняет минимум три пробы на секцию (или все, если их меньше). Отдельный набор
+`--suite diagnostics` добавляет вопросы о фактах, задачи на характерные ошибки и короткие ответы API.
+В пользовательских YAML можно включить эти секции вместе с основными пробами. `capabilities`
+поддерживает опциональные `params` с `tools`, `tool_choice` и `response_format`; диагностика смотрит на
+наличие вызова или формат ответа, а не исполняет инструменты и не проверяет соответствие JSON Schema.
+Отличия диагностических ответов дают максимум `warn`, а отсутствие таких проб в старых снимках — `skip`.
+
+### 5. Сервис
 
 ```bash
 cp config.example.yaml config.yaml   # отредактировать
-export LLMVERIFY_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=...
-./venv/bin/python -m llmverify serve --config config.yaml --host 127.0.0.1 --port 8088
+export BACKEND_FINGERPRINT_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=...
+./venv/bin/python -m backend_fingerprint serve --config config.yaml --host 127.0.0.1 --port 8088
 ```
 
 | Метод | Путь | Описание |
@@ -160,18 +182,22 @@ export LLMVERIFY_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=...
 | GET | `/api/reports/{target}/{file}` | отчёт |
 | POST | `/v1/chat/completions` | прокси к провайдеру (если `proxy.enabled`) |
 
-Ключевые метрики: `llmverify_audit_verdict`, `llmverify_check_status`, `llmverify_logprob_js_median`,
-`llmverify_mmd_pvalue`, `llmverify_template_overhead_delta`, `llmverify_proxy_token_mismatch_total`.
-Для критического алерта используется `llmverify_audit_consecutive_failures >= 2`: счётчик меняется только
+Ключевые метрики: `backend_fingerprint_audit_verdict`, `backend_fingerprint_check_status`, `backend_fingerprint_logprob_js_median`,
+`backend_fingerprint_mmd_pvalue`, `backend_fingerprint_template_overhead_delta`, `backend_fingerprint_proxy_token_mismatch_total`.
+Для критического алерта используется `backend_fingerprint_audit_consecutive_failures >= 2`: счётчик меняется только
 после нового завершённого аудита, поэтому удержание старого `FAIL` не имитирует подтверждение.
-Пример алертов — `deploy/alerts.yaml`.
+Пример алертов — `deploy/alerts.yaml`. Первый плановый аудит получает стартовую задержку не больше
+пяти минут. `max_reports_per_target` ограничивает число сохранённых пар отчёт–отпечаток; по умолчанию
+очистка отключена. `proxy.hf_load_timeout_s` ограничивает ожидание загрузки токенизатора, не прерывая
+сам рабочий поток; после тайм-аута проверка токенов отключается до перезапуска сервиса.
+`proxy.hf_local_files_only: true` запрещает загрузчику обращаться к HF Hub.
 
 ## Исполняемый файл (PyInstaller)
 
 ```bash
-scripts/build.sh                 # → dist/llmverify и dist/llmverify.sha256
-dist/llmverify --version
-dist/llmverify scan --models models.yaml
+scripts/build.sh                 # → dist/backend-fingerprint и dist/backend-fingerprint.sha256
+dist/backend-fingerprint --version
+dist/backend-fingerprint scan --models models.yaml
 ```
 
 - Один файл, без Python на целевой машине; встроенный набор проб доступен как `--suite default`.
@@ -187,7 +213,7 @@ dist/llmverify scan --models models.yaml
 
 ## Калибровка порогов
 
-Пороги по умолчанию (`Thresholds` в `llmverify/compare.py`) — разумный старт, но откалибруйте их:
+Пороги по умолчанию (`Thresholds` в `backend_fingerprint/compare.py`) — разумный старт, но откалибруйте их:
 
 1. Снимите эталон несколько раз в разное время и сопоставьте независимые пары снимков — так оценивается
    межснимочный шум и частота ложных `FAIL`. Повторы внутри одного снимка измеряют только локальный шум.
@@ -204,7 +230,9 @@ dist/llmverify scan --models models.yaml
 - **logprobs у провайдера нет** — остаются токенизатор и MMD; квантизацию MMD ловит, но нужны сотни семплов.
 - **Недетерминизм батчинга** (разные GPU, размер батча) даёт дрейф logprobs даже на правильной модели.
   Автоматический порог использует 90-й процентиль внутриснимочного шума эталона; межснимочный drift нужно
-  калибровать отдельными доверенными сборами.
+  калибровать отдельными доверенными сборами. Шум кандидата — диагностическая метрика, не порог.
+- **Скорость генерации** сравнивается только для одной и той же пробы и подтверждённого `completion_tokens`
+  с обеих сторон. У старых замеров единица измерения не гарантирована; для сравнения их нужно переснять.
 - **Свой системный промпт провайдера** смещает logprobs и MMD; виден по `template_overhead_delta`.
 - Прокси пропускает запросы с `tools`: шаблоны tool calling у провайдеров слишком различаются.
 - `PASS` означает «отклонение не обнаружено при доступном покрытии», а не равенство распределений и не
