@@ -7,11 +7,15 @@ import json
 import logging
 import os
 import random
+import re
 import secrets
 import sys
 from pathlib import Path
 
 from backend_fingerprint import __version__
+from backend_fingerprint.backends import (
+    api_base, default_library_dir, diagnose, load_backends, route_backend,
+)
 from backend_fingerprint.client import ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
@@ -19,7 +23,17 @@ from backend_fingerprint.fingerprint import Fingerprint, Library
 from backend_fingerprint.probes import builtin_suites, load_suite
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
-DEFAULT_LIBRARY = os.environ.get("BACKEND_FINGERPRINT_LIBRARY", "fingerprints")
+
+
+def _library_dir(a: argparse.Namespace) -> str:
+    """Каталог библиотеки: --library → $BACKEND_FINGERPRINT_LIBRARY → <корень настроек>/fingerprints."""
+    explicit = getattr(a, "library", None)
+    if explicit:
+        return explicit
+    env = os.environ.get("BACKEND_FINGERPRINT_LIBRARY")
+    if env:
+        return env
+    return str(default_library_dir(getattr(a, "root", None)))
 
 
 class CLIError(Exception):
@@ -50,28 +64,51 @@ def _progress(msg: str) -> None:
 
 # --- команды ----------------------------------------------------------------
 
+def _resolve_endpoint(a: argparse.Namespace) -> tuple[str, str, str | None, list[str]]:
+    """Адрес endpoint'а: явный --base-url или маршрут по конфигу бэкендов.
+
+    Возвращает (base_url с /v1, модель без префикса бэкенда, api_key, предупреждения).
+    """
+    if a.base_url:
+        if getattr(a, "backend", None):
+            raise CLIError("--backend задаётся только для конфига бэкендов (не вместе с --base-url)")
+        api_key = os.environ.get(a.api_key_env) if a.api_key_env else None
+        if a.api_key_env and not api_key:
+            raise CLIError(f"переменная окружения {a.api_key_env} не задана")
+        return a.base_url.rstrip("/"), a.model, api_key, []
+    if a.api_key_env:
+        raise CLIError("--api-key-env используется только вместе с --base-url; для конфига бэкендов ключ берётся из adapter.yaml/adapter.env")
+    cfg, warnings, root = load_backends(a.root)
+    try:
+        route = route_backend(cfg, getattr(a, "backend", None), a.model)
+    except ValueError as e:
+        hint = f"корень настроек: {root}" if root is not None else "корень настроек не найден (--root, cwd или ~/.ba)"
+        raise CLIError(f"{e}; {hint}") from None
+    return route.base_url, route.model, route.api_key, warnings
+
+
 def _endpoint_args(a: argparse.Namespace):
     try:
         suite = load_suite(a.suite).subset(a.probe_fraction, random.Random(secrets.randbits(64)))
     except (ValueError, FileNotFoundError) as e:
         raise CLIError(str(e)) from None
-    api_key = os.environ.get(a.api_key_env) if a.api_key_env else None
-    if a.api_key_env and not api_key:
-        raise CLIError(f"переменная окружения {a.api_key_env} не задана")
     try:
         extra = json.loads(a.extra_body) if a.extra_body else None
     except ValueError as e:
         raise CLIError(f"--extra-body: невалидный JSON: {e}") from None
     if extra is not None and not isinstance(extra, dict):
         raise CLIError("--extra-body должен быть JSON-объектом")
-    return suite, api_key, extra
+    base_url, model, api_key, warnings = _resolve_endpoint(a)
+    for w in warnings:
+        print(f"предупреждение: {w}", file=sys.stderr)
+    return suite, base_url, model, api_key, extra
 
 
 async def _collect(a: argparse.Namespace) -> int:
-    suite, api_key, extra = _endpoint_args(a)
-    async with ChatClient(a.base_url, a.model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
+    suite, base_url, model, api_key, extra = _endpoint_args(a)
+    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
         fp = await collect(client, suite, label=a.label, trusted=a.trusted, concurrency=a.concurrency)
-    out = Path(a.out) if a.out else Path(f"{fp.id}.json")
+    out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
     if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
         out = out / f"{fp.id}.json"
     fp.save(out)
@@ -184,11 +221,11 @@ async def _stability(a: argparse.Namespace) -> int:
 
     if not 2 <= a.runs <= 50 or not 0 <= a.threshold <= 1:
         raise CLIError("--runs: от 2 до 50; --threshold: от 0 до 1")
-    suite, api_key, extra = _endpoint_args(a)
+    suite, base_url, model, api_key, extra = _endpoint_args(a)
     suite.latency = None
     if not any((suite.tokenizer, suite.logprobs, suite.sampling)):
         raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
-    async with ChatClient(a.base_url, a.model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
+    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
         fps = [await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency)
                for i in range(a.runs)]
     result = summarize(fps, a.threshold)
@@ -233,10 +270,76 @@ def _suites(_: argparse.Namespace) -> int:
     return 0
 
 
+def _key_label(b) -> str:
+    """Описание поля key без раскрытия секрета: имя переменной либо «литерал»."""
+    if not b.key_ref:
+        return "—"
+    if b.key_ref != b.key:  # раскрыто из переменной окружения
+        return f"{b.key_ref} (из env)"
+    if os.environ.get(b.key_ref) is not None:
+        return f"{b.key_ref} (из env)"
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", b.key_ref):
+        return f"{b.key_ref} (переменная не задана — будет токеном)"
+    return "*** (литерал)"
+
+
+def _backends_list(a: argparse.Namespace) -> int:
+    cfg, warnings, root = load_backends(a.root)
+    for w in warnings:
+        print(f"предупреждение: {w}", file=sys.stderr)
+    if a.json:
+        print(json.dumps({
+            "root": str(root) if root else None,
+            "config": str(cfg.path) if cfg.path else None,
+            "warnings": warnings,
+            "backends": [{"name": b.name, "base": b.base, "base_url": api_base(b.base),
+                          "key_ref": b.key_ref, "has_key": bool(b.key)} for b in cfg.backends],
+        }, ensure_ascii=False, indent=2))
+        return 0
+    print(f"корень настроек: {root if root else '—'}")
+    print(f"конфиг: {cfg.path if cfg.path else '—'}")
+    if not cfg.backends:
+        print("бэкенды: —")
+        return 0
+    w = max(len(b.name) for b in cfg.backends)
+    wb = max(len(b.base) for b in cfg.backends)
+    print(f"{'NAME':<{w}}  {'BASE':<{wb}}  KEY")
+    for b in cfg.backends:
+        print(f"{b.name:<{w}}  {b.base:<{wb}}  {_key_label(b)}")
+    return 0
+
+
+def _backends_check(a: argparse.Namespace) -> int:
+    res = diagnose(a.root)
+    if a.json:
+        print(json.dumps({
+            "root": str(res.root),
+            "config": str(res.backends.path) if res.backends.path else None,
+            "errors": res.errors, "warnings": res.warnings,
+            "backends": [{"name": b.name, "base": b.base, "key_ref": b.key_ref,
+                          "has_key": bool(b.key)} for b in res.backends.backends],
+        }, ensure_ascii=False, indent=2))
+    else:
+        print(f"корень настроек: {res.root}")
+        print(f"конфиг: {res.backends.path if res.backends.path else '—'}")
+        for b in res.backends.backends:
+            print(f"  ✓ {b.name}: {b.base}  key={_key_label(b)}")
+        for w in res.warnings:
+            print(f"  предупреждение: {w}", file=sys.stderr)
+        for e in res.errors:
+            print(f"  ошибка: {e}", file=sys.stderr)
+        if not res.errors and not res.warnings:
+            print("ок")
+    return 1 if res.errors else 0
+
+
 def _serve(a: argparse.Namespace) -> int:
     import uvicorn
     from backend_fingerprint.service import create_app, load_config
-    app = create_app(load_config(a.config))
+    cfg = load_config(a.config)
+    if a.root is not None:
+        cfg = cfg.model_copy(update={"root": a.root})
+    app = create_app(cfg)
     uvicorn.run(app, host=a.host, port=a.port, log_level=a.log_level)
     return 0
 
@@ -250,13 +353,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def lib_arg(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--library", default=DEFAULT_LIBRARY,
-                        help="каталог библиотеки отпечатков (по умолчанию $BACKEND_FINGERPRINT_LIBRARY или ./fingerprints)")
+        sp.add_argument("--library", default=None,
+                        help="каталог библиотеки отпечатков (по умолчанию $BACKEND_FINGERPRINT_LIBRARY или <корень настроек>/fingerprints)")
+        root_arg(sp)
+
+    def root_arg(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--root", default=None,
+                        help="корень настроек с adapter.yaml/adapter.env и библиотекой fingerprints/ (по умолчанию cwd или ~/.ba; env BACKEND_FINGERPRINT_ROOT)")
 
     def endpoint_args(sp: argparse.ArgumentParser, fraction: float) -> None:
-        sp.add_argument("--base-url", required=True, help="адрес OpenAI-совместимого API")
-        sp.add_argument("--model", required=True)
-        sp.add_argument("--api-key-env", help="имя переменной окружения с ключом")
+        sp.add_argument("--base-url", help="адрес OpenAI-совместимого API (если не задан — из конфига бэкендов)")
+        sp.add_argument("--model", required=True, help="модель; допускается префикс бэкенда <name>.model")
+        sp.add_argument("--backend", help="имя бэкенда из adapter.yaml (по умолчанию — по префиксу модели или первый)")
+        sp.add_argument("--api-key-env", help="имя переменной окружения с ключом (только с --base-url)")
+        root_arg(sp)
         sp.add_argument("--suite", default="default", help="путь к YAML или имя встроенного набора")
         sp.add_argument("--concurrency", type=int, default=4)
         sp.add_argument("--probe-fraction", type=float, default=fraction)
@@ -267,7 +377,7 @@ def build_parser() -> argparse.ArgumentParser:
     endpoint_args(c, 1.0)
     c.add_argument("--label", required=True, help="метка модели")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
-    c.add_argument("--out", help="файл или каталог")
+    c.add_argument("--out", help="файл или каталог (по умолчанию <корень настроек>/fingerprints/<id>.json)")
 
     st = sub.add_parser("stability", help="измерить разброс серии снимков одного эндпоинта")
     endpoint_args(st, 0.5)
@@ -342,8 +452,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("suites", help="встроенные наборы проб")
 
+    bk = sub.add_parser("backends", help="конфиг бэкендов (adapter.yaml/adapter.env)")
+    bsub = bk.add_subparsers(dest="bcmd", required=True)
+    bl = bsub.add_parser("list", help="показать корень и бэкенды без секретов")
+    bl.add_argument("--json", action="store_true")
+    root_arg(bl)
+    bc = bsub.add_parser("check", help="офлайн-проверка корня и конфига")
+    bc.add_argument("--json", action="store_true")
+    root_arg(bc)
+
     s = sub.add_parser("serve", help="запустить сервис")
     s.add_argument("--config", required=True)
+    s.add_argument("--root", default=None, help="корень настроек бэкендов для целей с backend")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8088)
     s.add_argument("--log-level", default="info")
@@ -352,6 +472,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
+    if hasattr(a, "library"):
+        a.library = _library_dir(a)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if not a.verbose:  # httpx логирует каждый запрос — на сотнях проб это шум
         logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -380,6 +502,8 @@ def main(argv: list[str] | None = None) -> int:
             return _compare_cmd(a.candidate, a.reference, a)
         if a.cmd == "suites":
             return _suites(a)
+        if a.cmd == "backends":
+            return _backends_list(a) if a.bcmd == "list" else _backends_check(a)
         return _serve(a)
     except CLIError as e:
         print(f"ошибка: {e}", file=sys.stderr)
