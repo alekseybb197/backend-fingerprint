@@ -1,11 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-28
 
+- Подключение к бэкендам в формате backend-adapter: новый модуль `backend_fingerprint/backends.py`
+  (`adapter.yaml` со списком `backend: name/base/key`, `adapter.env` через `setdefault`, поиск корня
+  `--root` → cwd → `~/.ba`, env `BACKEND_FINGERPRINT_ROOT`, маршрутизация `<backend>.model` и fallback).
+- CLI: в `collect` и `stability` `--base-url` стал необязательным — без него endpoint берётся из конфига
+  бэкендов по `--model` (префикс бэкенда) и опциональному `--backend`; `--root`; новая команда
+  `backends list|check` без вывода секретов; явный `--base-url`/`--api-key-env` сохранён.
+- Сервис: `targets` поддерживают `backend: <name>` вместо `base_url`/`api_key_env` (корень — `root`/`serve --root`).
+- Документация: `backends.example.yaml`, раздел README о корне настроек и маршрутизации, примеры в `config.example.yaml`.
+- Тесты `tests/test_backends.py`: разбор YAML и ключей, маршрутизация, поиск корня, приоритет окружения,
+  `diagnose`, CLI `backends/collect/stability`, сервис с target по `backend`.
 - Создано локальное окружение `venv/` (Python 3.15.2), установлены зависимости из `requirements.txt`,
   50 тестов и CLI проходят; `pip freeze` совпадает с `requirements.txt`.
 - Уточнена формулировка политики о фиксации изменений в `changelog.md`; проверено игнорирование
   `tmp/`, `venv/` и служебного содержимого `.claude` в `.gitignore`.
+- Библиотека отпечатков по умолчанию перенесена из дерева проекта в корень настроек:
+  `<корень настроек>/fingerprints` (`~/.ba/fingerprints`). `collect` без `--out` и сервис
+  (`library_dir` по умолчанию) используют этот каталог; `--root` добавлен всем командам библиотеки
+  и `fingerprint show`. Приоритет: `--library` → `$BACKEND_FINGERPRINT_LIBRARY` → `<root>/fingerprints`.
+  Папка `fingerprints/` удалена из дерева проекта; обновлены README, `docs/guide.md`, примеры конфига;
+  тесты в `tests/test_backends.py` покрывают путь по умолчанию, `--library`, env, `--out` и сервис.
+- Добавлена подробная инструкция `docs/guide.md`: настройка окружения и бэкендов, подготовка эталона,
+  проверка провайдера, `scan`, библиотека, `stability`/`calibrate`, пороги, сервис, диагностика.
 - Документация `.github/` (шаблоны issue и PR) и `CONTRIBUTING.md` приведена в соответствие
   с проектом `backend-fingerprint`: обновлено имя проекта и ссылки, удалены несуществующие
   инструменты (`ruff`, `mypy`, `requirements-dev.txt`, CI-джобы `act`) и устаревшие примеры,

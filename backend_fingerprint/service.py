@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.background import BackgroundTask
 
 from backend_fingerprint import __version__
+from backend_fingerprint.backends import default_library_dir, load_backends, route_backend
 from backend_fingerprint.client import ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Report, Thresholds, compare
@@ -52,7 +53,8 @@ def parse_duration(v: Any) -> float:
 
 class TargetConfig(BaseModel):
     name: str
-    base_url: str
+    base_url: str | None = None  # либо backend: имя бэкенда из adapter.yaml
+    backend: str | None = None
     model: str
     api_key_env: str | None = None
     reference: str  # id или label доверенного эталона в библиотеке
@@ -70,6 +72,16 @@ class TargetConfig(BaseModel):
         if not NAME_RE.match(v):
             raise ValueError("name: только [A-Za-z0-9_.-], до 64 символов")
         return v
+
+    @model_validator(mode="after")
+    def _endpoint(self) -> "TargetConfig":
+        if not self.base_url and not self.backend:
+            raise ValueError(f"target {self.name}: нужен base_url или backend")
+        if self.base_url and self.backend:
+            raise ValueError(f"target {self.name}: base_url и backend взаимоисключающие")
+        if self.backend and self.api_key_env:
+            raise ValueError(f"target {self.name}: api_key_env задаётся только с base_url")
+        return self
 
     @field_validator("interval", mode="before")
     @classmethod
@@ -104,8 +116,9 @@ class ProxyConfig(BaseModel):
 
 
 class ServiceConfig(BaseModel):
-    library_dir: str = "fingerprints"
+    library_dir: str | None = None  # по умолчанию <root>/fingerprints
     reports_dir: str = "reports"
+    root: str | None = None  # корень настроек бэкендов для target'ов с backend
     max_reports_per_target: int | None = Field(None, ge=1)
     admin_token_env: str | None = None
     thresholds: Thresholds = Field(default_factory=Thresholds)
@@ -242,7 +255,8 @@ class ServiceState:
         self.http_factory = http_factory
         self.registry = registry or CollectorRegistry()
         self.metrics = Metrics(self.registry)
-        self.library = Library.load_dir(cfg.library_dir)
+        self.library_dir = cfg.library_dir or str(default_library_dir(cfg.root))
+        self.library = Library.load_dir(self.library_dir)
         self.reports_dir = Path(cfg.reports_dir).resolve()
         self.targets = {t.name: t for t in cfg.targets}
         for t in cfg.targets:
@@ -253,6 +267,7 @@ class ServiceState:
         self.last: dict[str, dict[str, Any]] = {}
         self._consecutive_failures = {t.name: 0 for t in cfg.targets}
         self._suites: dict[str, Suite] = {}
+        self._backend_cfg: tuple[Any] | tuple[()] = ()  # кеш load_backends(cfg.root)
         self._tasks: list[asyncio.Task[None]] = []
         self._proxy_http: httpx.AsyncClient | None = None
         self._token_counter = token_counter
@@ -266,6 +281,24 @@ class ServiceState:
             self._suites[path] = load_suite(path)
         return self._suites[path]
 
+    def _endpoint(self, t: TargetConfig) -> tuple[str, str, str | None]:
+        """Адрес, модель и ключ target'а: явный base_url либо маршрут по бэкендам."""
+        if t.base_url:
+            api_key = os.environ.get(t.api_key_env) if t.api_key_env else None
+            if t.api_key_env and not api_key:
+                raise RuntimeError(f"переменная окружения {t.api_key_env} не задана")
+            return t.base_url, t.model, api_key
+        if not self._backend_cfg:
+            cfg, warnings, _ = load_backends(self.cfg.root)
+            for w in warnings:
+                log.warning("бэкенды: %s", w)
+            self._backend_cfg = (cfg,)
+        try:
+            route = route_backend(self._backend_cfg[0], t.backend, t.model)
+        except ValueError as e:
+            raise RuntimeError(str(e)) from None
+        return route.base_url, route.model, route.api_key
+
     async def run_audit(self, name: str) -> Report:
         t = self.targets[name]
         async with self.locks[name]:
@@ -275,13 +308,11 @@ class ServiceState:
                 raise LookupError(f"доверенный эталон {t.reference!r} не найден в библиотеке")
             rng = random.Random(secrets.randbits(64))
             suite = self.suite(t.suite).subset(t.probe_fraction, rng)
-            api_key = os.environ.get(t.api_key_env) if t.api_key_env else None
-            if t.api_key_env and not api_key:
-                raise RuntimeError(f"переменная окружения {t.api_key_env} не задана")
+            base_url, model, api_key = self._endpoint(t)
             http = self.http_factory() if self.http_factory else None
             loop = asyncio.get_running_loop()
             t0 = loop.time()
-            async with ChatClient(t.base_url, t.model, api_key, http=http, own_http=True,
+            async with ChatClient(base_url, model, api_key, http=http, own_http=True,
                                   timeout_s=t.timeout_s, extra_body=t.extra_body) as client:
                 fp = await collect(client, suite, label=f"audit-{name}", concurrency=t.concurrency, rng=rng)
             rep = compare(fp, ref, self.cfg.thresholds, rng=np.random.default_rng(secrets.randbits(64)))
@@ -456,7 +487,7 @@ def create_app(cfg: ServiceConfig, *, http_factory: Callable[[], httpx.AsyncClie
 
     @app.post("/api/library/reload", dependencies=[Depends(require_admin)])
     async def library_reload() -> dict[str, Any]:
-        state.library = Library.load_dir(cfg.library_dir)
+        state.library = Library.load_dir(state.library_dir)
         return {"library": len(state.library)}
 
     @app.post("/api/audits/{name}", dependencies=[Depends(require_admin)])

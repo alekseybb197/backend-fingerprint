@@ -5,6 +5,7 @@
 ## Структура
 
 - `backend_fingerprint/client.py` — httpx-клиент OpenAI-compatible API (ретраи, стрим)
+- `backend_fingerprint/backends.py` — конфиг бэкендов в формате backend-adapter (`adapter.yaml`, `adapter.env`, корень настроек, маршрутизация модели, библиотека `<root>/fingerprints`)
 - `backend_fingerprint/probes.py`, `backend_fingerprint/suites/default.yaml` — набор проб и хеши проб
 - `backend_fingerprint/collector.py` — сбор отпечатка
 - `backend_fingerprint/stats.py` — JS для top-k logprobs, char-ngram признаки, MMD-тест
@@ -33,4 +34,5 @@
 
 - Тесты: `./venv/bin/python -m pytest -q`
 - CLI: `./venv/bin/python -m backend_fingerprint --help`
+- Бэкенды: `./venv/bin/python -m backend_fingerprint backends list --root ~/.ba` (секреты не выводятся)
 - Бинарник: `scripts/build.sh` → `dist/backend-fingerprint`

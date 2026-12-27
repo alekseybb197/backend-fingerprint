@@ -1,6 +1,7 @@
 # Конфигурация сервиса backend-fingerprint. Секреты — только через переменные окружения.
-library_dir: fingerprints        # каталог эталонов (*.json, collect --trusted)
+# library_dir: ../fingerprints     # по умолчанию <root>/fingerprints (root: / serve --root)
 reports_dir: reports             # сюда пишутся отпечатки аудитов и отчёты
+# root: ~/.ba                    # корень настроек бэкендов (adapter.yaml, adapter.env, fingerprints/) или serve --root
 # max_reports_per_target: 100    # по умолчанию без автоматического удаления
 admin_token_env: BACKEND_FINGERPRINT_ADMIN_TOKEN   # без него admin API выключен
 
@@ -34,6 +35,13 @@ targets:
     concurrency: 4
     timeout_s: 120
     extra_body: {}        # напр. {"chat_template_kwargs": {"enable_thinking": false}}
+
+  # Цель через конфиг бэкендов (adapter.yaml/adapter.env из root): вместо base_url/api_key_env
+  # - name: vendor-qwen-coder
+  #   backend: vendor
+  #   model: qwen-coder-32b
+  #   reference: qwen2.5-coder-32b@bf16
+  #   interval: 6h
 
 proxy:
   enabled: false

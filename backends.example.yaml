@@ -1,0 +1,22 @@
+# Конфиг бэкендов в формате backend-adapter (файл adapter.yaml в корне настроек).
+# Корень настроек: --root, $BACKEND_FINGERPRINT_ROOT, текущая папка, затем ~/.ba.
+# Рядом может лежать adapter.env с переменными окружения (подставляются через setdefault:
+# явное окружение сильнее файла). Здесь же по умолчанию хранится библиотека отпечатков —
+# <корень настроек>/fingerprints (переопределяется --library или $BACKEND_FINGERPRINT_LIBRARY).
+#
+# key — имя переменной окружения либо прямой токен. Значение в логи и CLI не выводится.
+backend:
+  - name: local
+    base: http://localhost:8000        # без /v1 — клиент добавит сам
+    key: LOCAL_KEY
+  - name: home
+    base: http://127.0.0.1:8002
+    key: HOME_KEY
+  - name: vendor
+    base: https://api.vendor.example
+    key: VENDOR_KEY
+#
+# Маршрутизация проверяемой модели (--model):
+#   vendor.qwen-coder-32b  → бэкенд vendor, модель qwen-coder-32b (префикс обрезается)
+#   qwen-coder-32b         → первый бэкенд (fallback)
+# Явный бэкенд: --backend vendor --model qwen-coder-32b.
