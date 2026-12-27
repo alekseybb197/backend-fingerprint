@@ -4,6 +4,8 @@
 
 Работает с любым OpenAI-совместимым API (`/v1/chat/completions`).
 
+Подробное пошаговое руководство по настройке и сбору отпечатков — [`docs/guide.md`](docs/guide.md).
+
 ## Идея
 
 Спрашивать модель «кто ты» бесполезно: самоидентификация задаётся системным
@@ -12,7 +14,7 @@
 по фиксированному набору проб и регулярно сравниваем с ним отпечаток провайдера.
 
 ```
- доверенный источник ─► collect --trusted ─► fingerprints/<id>.json  (эталон)
+ доверенный источник ─► collect --trusted ─► <root>/fingerprints/<id>.json  (эталон)
                                                     │
  провайдер ──► collect (случайное подмножество проб)│
                     │                               ▼
@@ -81,7 +83,7 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 ```bash
 ./venv/bin/python -m backend_fingerprint collect \
   --base-url http://localhost:8000/v1 --model Qwen/Qwen2.5-Coder-32B-Instruct \
-  --label qwen2.5-coder-32b@bf16 --trusted --out fingerprints/
+  --label qwen2.5-coder-32b@bf16 --trusted
 ```
 
 Для закрытых моделей эталон — только официальный API вендора (`--api-key-env ANTHROPIC_KEY` и т.п.).
@@ -96,11 +98,42 @@ export PROVIDER_KEY=...
 ./venv/bin/python -m backend_fingerprint collect --base-url https://api.provider.example/v1 \
   --model qwen-coder-32b --api-key-env PROVIDER_KEY --label provider-x --out tmp/provider-x.json
 
-./venv/bin/python -m backend_fingerprint compare tmp/provider-x.json fingerprints/qwen2.5-coder-32b-*.json
-./venv/bin/python -m backend_fingerprint identify tmp/provider-x.json --library fingerprints/
+./venv/bin/python -m backend_fingerprint identify tmp/provider-x.json
+./venv/bin/python -m backend_fingerprint compare tmp/provider-x.json qwen2.5-coder-32b@bf16
 ```
 
 Коды выхода `compare`: `0` pass, `3` warn, `2` fail, `4` inconclusive, `1` ошибка — удобно для CI/cron.
+
+### 2a. Конфигурация бэкендов (`--root`, формат backend-adapter)
+
+`collect` и `stability` могут брать адрес и ключ не из `--base-url`, а из конфига бэкендов
+в формате backend-adapter: в корне настроек лежит `adapter.yaml` (список `backend:` с `name`, `base`, `key`)
+и `adapter.env` с переменными окружения. Пример — `backends.example.yaml`.
+
+```bash
+./venv/bin/python -m backend_fingerprint backends list --root ~/.ba
+./venv/bin/python -m backend_fingerprint backends check --root ~/.ba   # офлайн-проверка, код 1 при ошибках
+
+# модель с префиксом бэкенда; префикс обрезается перед запросом к API
+./venv/bin/python -m backend_fingerprint collect --root ~/.ba \
+  --model vendor.qwen-coder-32b --label provider-x
+# явный бэкенд вместо префикса
+./venv/bin/python -m backend_fingerprint collect --root ~/.ba \
+  --backend vendor --model qwen-coder-32b --label provider-x
+# без --root корень ищется в cwd (adapter.yaml/adapter.env), затем в ~/.ba
+./venv/bin/python -m backend_fingerprint stability --model local.Qwen/Qwen2.5-Coder-32B-Instruct --runs 5
+```
+
+- `key` в `adapter.yaml` — имя переменной окружения либо прямой токен; `adapter.env` подставляется через
+  `setdefault`, явное окружение сильнее файла. В выводе `backends list/check` значения ключей не показываются.
+- Маршрутизация модели: запись `<backend>.model` уходит на указанный бэкенд с обрезанным префиксом;
+  без префикса используется первый бэкенд (fallback). `--backend` выбирает бэкенд явно, не меняя имя модели
+  (в том числе с префиксом имя модели не обрезается — для явного `--backend` передавайте имя без префикса).
+- Явный `--base-url` сохраняет прежнее поведение (`--api-key-env`); он несовместим с `--backend` и
+  конфигом бэкендов. Неизвестный бэкенд и битые записи конфига дают понятную ошибку/предупреждение.
+- Корень настроек: `--root`, иначе `$BACKEND_FINGERPRINT_ROOT`, иначе текущая папка с `adapter.yaml`/
+  `adapter.env`, иначе `~/.ba`. Сервис (`serve`) также поддерживает `--root` и цели с `backend: <name>`
+  вместо `base_url` и `api_key_env` (см. `config.example.yaml`).
 
 ### 3. Пакетный сбор и сопоставление (`scan`, `library`)
 
@@ -109,7 +142,7 @@ export PROVIDER_KEY=...
 
 ```bash
 export PROVIDER_X_KEY=... VENDOR_KEY=...
-backend-fingerprint scan --models models.yaml --library fingerprints --report tmp/scan.json --strict
+backend-fingerprint scan --models models.yaml --report tmp/scan.json --strict
 ```
 
 Для каждой модели `scan` снимает отпечаток, кладёт его в библиотеку и показывает ближайшие отпечатки
@@ -140,13 +173,16 @@ backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 `identify`, `library match` и `scan` показывают оценку сходства и доступные компоненты. Эта оценка
 не является вероятностью совпадения модели. `backend-fingerprint fingerprint show <файл|id|label>`
 показывает покрытие, возможности, заметки и ошибки без вывода ответов на пробы.
-Каталог библиотеки по умолчанию — `./fingerprints` или `$BACKEND_FINGERPRINT_LIBRARY`.
+Библиотека отпечатков по умолчанию — `<корень настроек>/fingerprints` (рядом с `adapter.yaml`/
+`adapter.env`: `~/.ba/fingerprints` или папка проекта, если в ней есть конфиг бэкендов). Без `--out`
+`collect` кладёт отпечаток туда же. Приоритет: `--library` → `$BACKEND_FINGERPRINT_LIBRARY` →
+`<корень настроек>/fingerprints`; `--root` поддерживается всеми командами библиотеки.
 
 ### 4. Стабильность и дополнительная диагностика
 
 ```bash
 backend-fingerprint stability --base-url http://localhost:8000/v1 --model MODEL --runs 5
-backend-fingerprint calibrate REFERENCE_LABEL --library fingerprints --margin 0.02
+backend-fingerprint calibrate REFERENCE_LABEL --margin 0.02
 ```
 
 `stability` повторяет одно подмножество проб без замеров латентности. Разброс выше `--threshold` (по
