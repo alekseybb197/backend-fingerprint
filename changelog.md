@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Создано локальное окружение `venv/` (Python 3.15.2), установлены зависимости из `requirements.txt`,
+  50 тестов и CLI проходят; `pip freeze` совпадает с `requirements.txt`.
+- Уточнена формулировка политики о фиксации изменений в `changelog.md`; проверено игнорирование
+  `tmp/`, `venv/` и служебного содержимого `.claude` в `.gitignore`.
+- Документация `.github/` (шаблоны issue и PR) и `CONTRIBUTING.md` приведена в соответствие
+  с проектом `backend-fingerprint`: обновлено имя проекта и ссылки, удалены несуществующие
+  инструменты (`ruff`, `mypy`, `requirements-dev.txt`, CI-джобы `act`) и устаревшие примеры,
+  исправлено имя `changelog.md`, команды проверок переведены на локальное окружение `./venv`.
+
 ## 0.4.0 — 2026-12-21
 
 - Проект переименован в `backend-fingerprint`: Python-пакет `backend_fingerprint`, CLI и бинарник
