@@ -4,7 +4,7 @@ defaults:
   suite: default
   probe_fraction: 1.0     # для эталонов — всегда полный набор
   concurrency: 4
-  thinking: "off"         # отключить рассуждения и проверить это; as-is — ничего не менять
+  thinking: auto          # отключить рассуждения, а если нельзя (gpt-oss) — сократить; off | minimal | as-is
 
 endpoints:
   local-vllm:

@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import random
 import secrets
 from collections import Counter
@@ -13,43 +14,70 @@ from typing import Any
 
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
-from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite
-from backend_fingerprint.thinking import ThinkingMode, choice_thinks, disable_thinking, user_controls_thinking
+from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
+from backend_fingerprint.thinking import (
+    REASONING_HEADROOM, ThinkingError, ThinkingMode, choice_thinks, disable_thinking, limit_thinking,
+    user_controls_thinking,
+)
 
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
 # Ответы, которыми endpoint сообщает «параметр не поддерживается», а не временный сбой.
 UNSUPPORTED_STATUSES = {400, 404, 422, 501}
+# Формат harmony (gpt-oss): ответ начинается служебным заголовком <|channel|>analysis<|message|>,
+# вероятность которого всегда 1. Сигнал о весах несёт только первый токен после него.
+HARMONY_START = "<|channel|>"
+HARMONY_BODY = "<|message|>"
+HARMONY_LP_TOKENS = 8
+# Если проба потеряла больше ответов, уцелели только случаи с коротким рассуждением — выборка смещена.
+MAX_LOST_SHARE = 0.2
 
 
 def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any],
-                         thinking_off: bool = False) -> tuple[dict[str, str], str]:
+                         mode: str = "as-is") -> tuple[dict[str, str], str]:
     """Связывает пробы с дополнительными параметрами запроса, не сохраняя их значения.
 
     Пустой extra_body оставляет старые хеши неизменными для совместимости со
     снимками schema_version=1. Непустой контекст обязан совпасть, иначе пробы
     не участвуют в сравнении.
 
-    thinking_off входит в контекст как режим, а не как параметр запроса: эталон с vLLM
+    Режимы off и minimal входят в контекст как режим, а не как параметр запроса: эталон с vLLM
     и кандидат у провайдера с другим способом отключения остаются сопоставимыми.
     """
-    if thinking_off:
+    if mode == "off":
         extra_body = {"extra_body": extra_body, "thinking": "off"}
+    elif mode == "minimal":
+        extra_body = {"extra_body": extra_body, "thinking": "minimal", "headroom": REASONING_HEADROOM}
     canonical = json.dumps(extra_body, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     context_hash = hashlib.sha256(canonical.encode()).hexdigest()
     if not extra_body:
         return dict(probe_hashes), context_hash
-    bound = {
-        key: hashlib.sha256(json.dumps(
-            {"probe_hash": value, "request_context": context_hash}, sort_keys=True
-        ).encode()).hexdigest()[:16]
-        for key, value in probe_hashes.items()
-    }
-    return bound, context_hash
+    return {key: bound_hash(value, context_hash) for key, value in probe_hashes.items()}, context_hash
+
+
+def _logprob_tokens(data: dict[str, Any]) -> list[Any]:
+    choices = data.get("choices") or [{}]
+    lp = choices[0].get("logprobs")
+    content = lp.get("content") if isinstance(lp, dict) else None
+    return [str(t.get("token")) if isinstance(t, dict) else None for t in content] if isinstance(content, list) else []
+
+
+def is_harmony(data: dict[str, Any]) -> bool:
+    return _logprob_tokens(data)[:1] == [HARMONY_START]
+
+
+def _logsumexp(values: list[float]) -> float:
+    top = max(values)
+    if not math.isfinite(top):
+        return top
+    return top + math.log(sum(math.exp(v - top) for v in values))
 
 
 def parse_top_logprobs(data: dict[str, Any]) -> dict[str, float] | None:
-    """Достаёт top-k logprobs первого сгенерированного токена (chat и legacy форматы)."""
+    """Достаёт top-k logprobs первого содержательного токена (chat и legacy форматы).
+
+    Обычно это первый сгенерированный токен, в harmony — первый после служебного заголовка.
+    """
     choices = data.get("choices") or []
     if not choices:
         return None
@@ -58,12 +86,20 @@ def parse_top_logprobs(data: dict[str, Any]) -> dict[str, float] | None:
         return None
     content = lp.get("content")
     if isinstance(content, list) and content:
-        first = content[0]
-        out = {
-            t["token"]: float(t["logprob"])
-            for t in first.get("top_logprobs") or []
-            if isinstance(t, dict) and "token" in t and t.get("logprob") is not None
-        }
+        position = 0
+        if is_harmony(data):
+            tokens = _logprob_tokens(data)
+            position = tokens.index(HARMONY_BODY) + 1 if HARMONY_BODY in tokens else len(tokens)
+        if position >= len(content):
+            return None
+        first = content[position]
+        # Токены с неполным символом UTF-8 (части эмодзи) приходят с одинаковым текстом '' или '\\ufffd'.
+        # Их вероятности складываются, иначе в словаре остался бы последний, самый слабый.
+        same: dict[str, list[float]] = {}
+        for t in first.get("top_logprobs") or []:
+            if isinstance(t, dict) and "token" in t and t.get("logprob") is not None:
+                same.setdefault(t["token"], []).append(float(t["logprob"]))
+        out = {token: lps[0] if len(lps) == 1 else _logsumexp(lps) for token, lps in same.items()}
         if not out and "token" in first and first.get("logprob") is not None:
             out = {first["token"]: float(first["logprob"])}
         return out or None
@@ -90,10 +126,22 @@ async def collect(
     user_extra = client.extra_body
     if user_controls_thinking(user_extra):
         thinking = "as-is"  # режим задан явно и уже входит в контекст через extra_body
-    thinking_via = await disable_thinking(client) if thinking == "off" else None
+    thinking_via, thinking_tokens = None, None
+    if thinking in ("auto", "off"):
+        try:
+            thinking_via = await disable_thinking(client)
+            thinking = "off"
+        except ThinkingError as e:
+            if thinking == "off":
+                raise
+            log.info("%s", e)
+            thinking = "minimal"
+    if thinking == "minimal":
+        thinking_via, thinking_tokens = await limit_thinking(client)
+    headroom = REASONING_HEADROOM if thinking == "minimal" else 0
     sem = asyncio.Semaphore(max(1, concurrency))
     probe_hashes, context_hash = bind_request_context(
-        suite.probe_hashes(), user_extra, thinking_off=thinking == "off")
+        suite.probe_hashes(), user_extra, mode=thinking)
     fp = Fingerprint(
         id=new_fingerprint_id(label),
         label=label,
@@ -105,8 +153,14 @@ async def collect(
         probe_hashes=probe_hashes,
         context_sha256=context_hash,
         collection={"concurrency": max(1, concurrency), "thinking": thinking,
-                    **({"thinking_via": thinking_via} if thinking_via else {})},
+                    **({"thinking_via": thinking_via} if thinking_via else {}),
+                    **({"thinking_tokens": thinking_tokens} if thinking_tokens else {}),
+                    **({"reasoning_headroom": headroom} if headroom else {})},
     )
+    if thinking_tokens and None not in thinking_tokens.values() \
+            and thinking_tokens["minimal"] >= thinking_tokens["default"]:
+        fp.notices.append("сокращение рассуждений не уменьшило расход токенов на пробном запросе: "
+                          "провайдер мог проигнорировать параметр")
     raw_tok: dict[str, int] = {}
     # Пустой ответ бывает двух видов. finish_reason=stop без рассуждения — модель сама
     # завершила ответ, это наблюдение. Всё остальное (length, рассуждение без ответа,
@@ -125,7 +179,9 @@ async def collect(
             text = choice_text(ch)
             thought = choice_thinks(ch)
             reasoning_seen += thought
-            if text.strip() or (ch.get("finish_reason") == "stop" and not thought):
+            # Ответ harmony оборван внутри заголовка: в content попали одни служебные токены.
+            torn = ch.get("finish_reason") == "length" and text.lstrip().startswith(("<|start|>", HARMONY_START))
+            if not torn and (text.strip() or (ch.get("finish_reason") == "stop" and not thought)):
                 kept.append(text)
                 continue
             reason = f"finish_reason={ch.get('finish_reason')}"
@@ -156,6 +212,7 @@ async def collect(
 
     # --- проверка поддержки logprobs -----------------------------------
     lp_first: tuple[str, dict[str, float]] | None = None
+    lp_max_tokens = 1
     fp.capabilities["logprobs"] = False
     if suite.logprobs and suite.logprobs.probes:
         p0 = suite.logprobs.probes[0]
@@ -165,7 +222,14 @@ async def collect(
                 logprobs=True, top_logprobs=suite.logprobs.top_k,
             )
             parsed = parse_top_logprobs(r.data)
-            if parsed:
+            if is_harmony(r.data):
+                fp.capabilities["logprobs"] = True
+                lp_max_tokens = HARMONY_LP_TOKENS
+                fp.collection["logprob_position"] = "harmony-body"
+                # Другая позиция — другая проба: со снимками, где записан заголовок, не сравнивать.
+                fp.probe_hashes = {k: hashlib.sha256(f"{v}|harmony-body".encode()).hexdigest()[:16]
+                                   if k.startswith("lp:") else v for k, v in fp.probe_hashes.items()}
+            elif parsed:
                 fp.capabilities["logprobs"] = True
                 lp_first = (p0.id, parsed)
             else:
@@ -195,13 +259,13 @@ async def collect(
         for p in suite.tokenizer.probes:
             jobs.append(("tok", p.id, suite.messages(p.text), {"max_tokens": 1, "temperature": 0}))
     if suite.logprobs and fp.capabilities["logprobs"]:
-        lpp = {"max_tokens": 1, "temperature": 0, "logprobs": True, "top_logprobs": suite.logprobs.top_k}
+        lpp = {"max_tokens": lp_max_tokens, "temperature": 0, "logprobs": True, "top_logprobs": suite.logprobs.top_k}
         for p in suite.logprobs.probes:
             reps = suite.logprobs.repeats - (1 if lp_first and lp_first[0] == p.id else 0)
             jobs.extend(("lp", p.id, suite.messages(p.prompt), lpp) for _ in range(reps))
     if suite.sampling:
         s = suite.sampling
-        sp = {"max_tokens": s.max_tokens, "temperature": s.temperature, "top_p": s.top_p}
+        sp = {"max_tokens": s.max_tokens + headroom, "temperature": s.temperature, "top_p": s.top_p}
         for p in s.probes:
             if s.use_n_param:
                 jobs.append(("smp", p.id, suite.messages(p.prompt), {**sp, "n": s.n}))
@@ -211,7 +275,7 @@ async def collect(
         fp.collection["logprob_repeats"] = suite.logprobs.repeats
     if suite.behavior:
         fp.collection["behavior_repeats"] = suite.behavior.repeats
-        bp = {"max_tokens": suite.behavior.max_tokens, "temperature": suite.behavior.temperature}
+        bp = {"max_tokens": suite.behavior.max_tokens + headroom, "temperature": suite.behavior.temperature}
         for p in suite.behavior.probes:
             jobs.extend(("beh", p.id, suite.messages(p.prompt), bp) for _ in range(suite.behavior.repeats))
 
@@ -309,11 +373,14 @@ async def collect(
         msg = f"{key}: пустых ответов {lost}/{totals[key]} ({why})"
         if lost == totals[key]:
             err(msg)
+        elif key.startswith("smp:") and lost / totals[key] > MAX_LOST_SHARE:
+            fp.samples.pop(key.removeprefix("smp:"), None)
+            err(msg + " — уцелевшая выборка смещена, проба исключена")
         else:
             fp.notices.append(msg)
-    if any(sum(r.values()) == totals[k] for k, r in blanks.items()):
-        fp.notices.append("ответы без текста: вероятно, модель рассуждает и не укладывается в max_tokens — "
-                          "отключите рассуждения (--thinking off или --extra-body) или увеличьте max_tokens в наборе проб")
+    if thinking == "as-is" and totals and reasoning_seen / sum(totals.values()) >= 0.5:
+        fp.notices.append("модель рассуждает, и рассуждение расходует max_tokens проб: ответы короче, чем задумано. "
+                          "Уберите параметр рассуждений из --extra-body и используйте --thinking auto")
 
     if fp.tokenizer_baseline is not None:
         fp.tokenizer_deltas = {k: v - fp.tokenizer_baseline for k, v in sorted(raw_tok.items())}

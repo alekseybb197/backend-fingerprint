@@ -45,3 +45,15 @@ def test_provider_without_logprobs_is_not_a_collection_error(suite):
     assert rep.check("collection").status == "pass"
     assert rep.check("logprobs").status == "skip"
     assert rep.verdict == "pass", rep.model_dump_json(indent=2)
+
+
+def test_tokens_with_equal_text_are_summed():
+    """Части эмодзи приходят с пустым текстом: раньше оставался только последний, самый слабый."""
+    import math
+
+    from backend_fingerprint.collector import parse_top_logprobs
+
+    top = [{"token": "", "logprob": math.log(0.6)}, {"token": "Monday", "logprob": math.log(0.1)},
+           {"token": "", "logprob": math.log(0.2)}, {"token": "", "logprob": -9999.0}]
+    out = parse_top_logprobs({"choices": [{"logprobs": {"content": [{"token": "", "top_logprobs": top}]}}]})
+    assert math.isclose(math.exp(out[""]), 0.8) and math.isclose(math.exp(out["Monday"]), 0.1)

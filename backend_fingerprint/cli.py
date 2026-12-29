@@ -12,13 +12,14 @@ import secrets
 import sys
 from pathlib import Path
 
-from backend_fingerprint import __version__
+from backend_fingerprint import __version__, stats
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
 from backend_fingerprint.client import APIError, ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
+from backend_fingerprint.family import family_name, rank_families
 from backend_fingerprint.fingerprint import Fingerprint, Library
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.thinking import ThinkingError
@@ -119,6 +120,7 @@ async def _collect(a: argparse.Namespace) -> int:
     print(f"  logprobs={fp.capabilities.get('logprobs')} tok={len(fp.tokenizer_deltas)} "
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
+    print(f"  семейство токенизатора: {family_name(fp) or 'не определено'}")
     for n in fp.notices:
         print(f"  · {n}", file=sys.stderr)
     for e in fp.errors[:5]:
@@ -269,6 +271,25 @@ def _fingerprint_show(a: argparse.Namespace) -> int:
     return 0
 
 
+def _family(a: argparse.Namespace) -> int:
+    fp = _load_fp(a.ref, a.library)
+    rows = rank_families(fp)
+    step = stats.logit_step([x for reps in fp.logprobs.values() for x in reps])
+    result = {"id": fp.id, "label": fp.label, "family": family_name(fp), "logit_step": step,
+              "precision_hint": stats.precision_hint(step), "ranking": rows[:a.top]}
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(f"{fp.label} ({fp.id})")
+    print(f"семейство токенизатора: {result['family'] or 'не определено'}")
+    for r in result["ranking"]:
+        print(f"  {r['matched']:>2}/{r['total']}  {r['family']}")
+    if not rows:
+        print("  пробы сняты не набором default — сравнить с таблицей нельзя")
+    print(f"шаг logits: 1/{1 / step:.0f}, похоже на {result['precision_hint']}" if step else "шаг logits: не определён")
+    return 0
+
+
 def _suites(_: argparse.Namespace) -> int:
     for name in builtin_suites():
         print(name)
@@ -376,9 +397,10 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--rate-limit-wait", type=_positive, default=300.0,
                         help="сколько секунд один запрос может ждать снятия 429 (по умолчанию 300)")
         sp.add_argument("--extra-body", help="JSON-объект дополнительных параметров запроса")
-        sp.add_argument("--thinking", choices=["off", "as-is"], default="off",
-                        help="off (по умолчанию) — отключить рассуждения и проверить, что они отключены; "
-                             "as-is — ничего не менять. Режим, заданный в --extra-body, сильнее")
+        sp.add_argument("--thinking", choices=["auto", "off", "minimal", "as-is"], default="auto",
+                        help="auto (по умолчанию) — отключить рассуждения, а если нельзя — сократить; "
+                             "off — только отключить, иначе ошибка; minimal — сократить (reasoning_effort=low) "
+                             "и дать запас max_tokens; as-is — ничего не менять. Режим, заданный в --extra-body, сильнее")
 
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
     endpoint_args(c, 1.0)
@@ -401,6 +423,12 @@ def build_parser() -> argparse.ArgumentParser:
     fs.add_argument("ref", help="файл, id или label")
     fs.add_argument("--json", action="store_true")
     lib_arg(fs)
+
+    fam = sub.add_parser("family", help="определить семейство по токенизатору (эталон не нужен)")
+    fam.add_argument("ref", help="файл, id или label")
+    fam.add_argument("--top", type=int, default=3)
+    fam.add_argument("--json", action="store_true")
+    lib_arg(fam)
 
     exit_help = "Коды выхода: 0 pass, 1 ошибка, 2 fail, 3 warn, 4 inconclusive."
     k = sub.add_parser("compare", help="сравнить кандидата с эталоном (файлы, id или label)", epilog=exit_help)
@@ -486,6 +514,8 @@ def main(argv: list[str] | None = None) -> int:
             return _calibrate(a)
         if a.cmd == "fingerprint":
             return _fingerprint_show(a)
+        if a.cmd == "family":
+            return _family(a)
         if a.cmd == "compare":
             return _compare_cmd(a.candidate, a.reference, a)
         if a.cmd == "identify":

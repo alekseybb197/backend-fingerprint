@@ -83,8 +83,9 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 
 Для закрытых моделей эталон — только официальный API вендора (`--api-key-env ANTHROPIC_KEY` и т.п.).
 
-Для «думающих» моделей рассуждения по умолчанию отключаются (`--thinking off`): способ подбирается
-и проверяется пробным запросом. Чтобы не трогать режим — `--thinking as-is` или свой параметр в
+Для «думающих» моделей рассуждения по умолчанию отключаются, а если модель этого не позволяет
+(gpt-oss) — сокращаются до `reasoning_effort=low` с запасом `max_tokens` (`--thinking auto`): способ
+подбирается и проверяется пробным запросом. Чтобы не трогать режим — `--thinking as-is` или свой параметр в
 `--extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'` (он сильнее).
 
 ### 2. Разовая проверка провайдера
@@ -172,6 +173,15 @@ backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 `adapter.env`: `~/.ba/fingerprints` или папка проекта, если в ней есть конфиг бэкендов). Без `--out`
 `collect` кладёт отпечаток туда же. Приоритет: `--library` → `$BACKEND_FINGERPRINT_LIBRARY` →
 `<корень настроек>/fingerprints`; `--root` поддерживается всеми командами библиотеки.
+
+### 3a. Семейство модели без эталона
+
+```bash
+./venv/bin/python -m backend_fingerprint family tmp/provider-x.json
+```
+
+Команда сверяет токенизатор с таблицей открытых моделей (Qwen, Llama, gpt-oss, DeepSeek, Gemma, Mistral и др.).
+Размер и версию модели она не определяет — для этого нужен доверенный эталон и `compare`.
 
 ### 4. Стабильность и дополнительная диагностика
 

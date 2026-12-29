@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from backend_fingerprint.client import ChatClient
 from backend_fingerprint.collector import collect
-from backend_fingerprint.compare import Report, Thresholds, compare, fingerprint_distance, identify
+from backend_fingerprint.compare import RELATION_TEXT, Report, Thresholds, compare, fingerprint_distance, identify
 from backend_fingerprint.fingerprint import Fingerprint, Library
 from backend_fingerprint.probes import load_suite
 from backend_fingerprint.thinking import ThinkingMode
@@ -67,7 +67,7 @@ class ModelSpec(BaseModel):
 
 class ScanDefaults(BaseModel):
     suite: str = "default"
-    thinking: ThinkingMode = "off"
+    thinking: ThinkingMode = "auto"
     probe_fraction: float = Field(1.0, gt=0.0, le=1.0)
     concurrency: int = Field(4, ge=1, le=64)
 
@@ -294,6 +294,7 @@ def scan_summary(items: list[ScanItem]) -> dict[str, Any]:
             row["comparison"] = {
                 "reference_id": it.report.reference_id, "reference_label": it.report.reference_label,
                 "verdict": it.report.verdict,
+                "relation": it.report.relation,
                 "checks": {c.name: {"status": c.status, "detail": c.detail} for c in it.report.checks},
                 "warnings": it.report.warnings,
             }
@@ -328,6 +329,7 @@ def render_scan(items: list[ScanItem]) -> str:
             lines.append(f"    сравнение с эталоном {it.report.reference_label}: "
                          f"{ICON[it.report.verdict]} {it.report.verdict.upper()}  "
                          + " ".join(f"{c.name}={c.status}" for c in it.report.checks))
+            lines.append(f"      вывод: {RELATION_TEXT[it.report.relation]}")
             fails = [c for c in it.report.checks if c.status in ("fail", "warn")]
             for c in fails:
                 lines.append(f"      {c.name}: {c.detail}")
