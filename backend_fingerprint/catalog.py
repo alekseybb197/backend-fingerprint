@@ -67,7 +67,7 @@ class ModelSpec(BaseModel):
 
 class ScanDefaults(BaseModel):
     suite: str = "default"
-    thinking: ThinkingMode = "off"
+    thinking: ThinkingMode = "auto"
     probe_fraction: float = Field(1.0, gt=0.0, le=1.0)
     concurrency: int = Field(4, ge=1, le=64)
 

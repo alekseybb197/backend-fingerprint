@@ -123,6 +123,12 @@ def _logprob_noise(fp: Fingerprint, ids: list[str]) -> float:
     return float(np.quantile(distances, 0.9)) if distances else 0.0
 
 
+def _logprob_signal(fp: Fingerprint, ids: list[str]) -> float:
+    """Насколько распределения зависят от промпта: медиана JS между разными пробами снимка."""
+    distances = [stats.topk_js(fp.logprobs[a][0], fp.logprobs[b][0])[0] for a, b in combinations(ids, 2)]
+    return float(np.median(distances)) if distances else 0.0
+
+
 def check_logprobs(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult:
     c_has, r_has = c.capabilities.get("logprobs", False), r.capabilities.get("logprobs", False)
     if r_has and not c_has:
@@ -160,7 +166,10 @@ def check_logprobs(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResul
     top1 = float(np.mean(agree))
     js_limit = max(noise * th.logprob_js_factor, th.logprob_js_floor)
 
+    signal = _logprob_signal(r, ids)
+
     metrics = {
+        "signal_js_median": _r(signal, 6),
         "probes": len(ids), "coverage": _r(coverage), "top1_agreement": _r(top1),
         "reference_self_top1": _r(ref_self_top1), "js_median": _r(js_med, 6),
         "js_q90": _r(js_q90, 6), "js_limit": _r(js_limit, 6), "noise_js_q90": _r(noise, 6),
@@ -179,6 +188,12 @@ def check_logprobs(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResul
             problems.append(f"top-1 также изменился: совпадение {top1:.0%}")
         return CheckResult(name="logprobs", status="fail", metrics=metrics,
                            detail="; ".join(problems) + " — другие веса, квантизация или другой файнтюн")
+    # Если у эталона разные промпты дают одно и то же распределение (служебный токен с
+    # вероятностью 1), совпадение ничего не говорит о весах. Расхождение при этом значимо.
+    if signal <= js_limit:
+        return CheckResult(name="logprobs", status="skip", metrics=metrics,
+                           detail=f"пробы неинформативны: JS между разными промптами {signal:.2g} "
+                                  f"не превышает порога {js_limit:.2g}")
     # На почти равных логитах top-1 может переключаться при ничтожном изменении
     # распределения. Сам по себе такой argmax-flip не является жёстким доказательством.
     detail = "распределения logprobs в пределах внутриснимочного шума эталона"
@@ -393,7 +408,8 @@ def fingerprint_distance(a: Fingerprint, b: Fingerprint) -> tuple[float, dict[st
     if tok_ids:
         comp["tokenizer"] = sum(a.tokenizer_deltas[i] != b.tokenizer_deltas[i] for i in tok_ids) / len(tok_ids)
     lp_ids = [i for i in _common(a, b, "lp") if a.logprobs.get(i) and b.logprobs.get(i)]
-    if lp_ids:
+    floor = Thresholds().logprob_js_floor
+    if lp_ids and (len(lp_ids) < 2 or max(_logprob_signal(a, lp_ids), _logprob_signal(b, lp_ids)) > floor):
         agree = np.mean([stats.majority_top1(a.logprobs[i]) == stats.majority_top1(b.logprobs[i]) for i in lp_ids])
         jac = median(median(stats.topk_js(x, y)[1] for x in a.logprobs[i] for y in b.logprobs[i])
                      for i in lp_ids)

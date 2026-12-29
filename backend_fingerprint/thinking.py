@@ -1,4 +1,4 @@
-"""Отключение рассуждений с проверкой результата.
+"""Отключение рассуждений с проверкой результата, а где это невозможно — их сокращение.
 
 Единого параметра у OpenAI-совместимых API нет, а неподдерживаемый параметр одни
 серверы отвергают (400), другие молча игнорируют. Поэтому способ подбирается по
@@ -13,10 +13,13 @@ from pydantic import BeforeValidator
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, reasoning_text
 
 # YAML 1.1 читает off без кавычек как False.
-ThinkingMode = Annotated[Literal["off", "as-is"], BeforeValidator(lambda v: "off" if v is False else v)]
+ThinkingMode = Annotated[Literal["auto", "off", "minimal", "as-is"], BeforeValidator(lambda v: "off" if v is False else v)]
 REJECTED = {400, 404, 422, 501}
 PREFLIGHT_PROMPT = "What is 17 * 23? Answer with the number only."
 PREFLIGHT_MAX_TOKENS = 512
+# В режиме minimal рассуждение расходует тот же max_tokens, что и ответ, поэтому пробам
+# добавляется запас. Он входит в контекст сравнения: менять — значит переснимать эталоны.
+REASONING_HEADROOM = 1024
 
 # Порядок важен: сначала самый распространённый способ (vLLM, SGLang, llama.cpp).
 DIALECTS: dict[str, dict[str, Any]] = {
@@ -24,6 +27,13 @@ DIALECTS: dict[str, dict[str, Any]] = {
     "enable_thinking": {"enable_thinking": False},
     "thinking.type": {"thinking": {"type": "disabled"}},
     "reasoning_effort": {"reasoning_effort": "none"},
+}
+
+
+# Для моделей, у которых рассуждения не отключаются (gpt-oss и подобные).
+MINIMAL_DIALECTS: dict[str, dict[str, Any]] = {
+    "reasoning_effort": {"reasoning_effort": "low"},
+    "chat_template_kwargs.reasoning_effort": {"chat_template_kwargs": {"reasoning_effort": "low"}},
 }
 
 
@@ -87,3 +97,36 @@ async def disable_thinking(client: ChatClient) -> str:
     raise ThinkingError(
         "модель рассуждает, отключить не удалось (" + "; ".join(tried) + "). Задайте параметр провайдера "
         "через extra_body или снимайте отпечаток в режиме thinking=as-is с набором, где max_tokens достаточно велик")
+
+
+async def limit_thinking(client: ChatClient) -> tuple[str, dict[str, int | None]]:
+    """Сокращает рассуждения. Принят способ, при котором ответ отделён от рассуждения и помещается в лимит.
+
+    Возвращает имя способа и расход токенов на пробный запрос до и после: по нему видно,
+    не проигнорирован ли параметр.
+    """
+    original = client.extra_body
+    messages = [{"role": "user", "content": PREFLIGHT_PROMPT}]
+    params = {"max_tokens": PREFLIGHT_MAX_TOKENS, "temperature": 0}
+    before = (await client.chat(messages, **params)).usage.get("completion_tokens")
+    tried = []
+    for name, patch in MINIMAL_DIALECTS.items():
+        client.extra_body = _merge(original, patch)
+        try:
+            result = await client.chat(messages, **params)
+        except APIError as e:
+            if e.status not in REJECTED:
+                client.extra_body = original
+                raise
+            tried.append(f"{name}: HTTP {e.status}")
+            continue
+        choice = result.choices[0] if result.choices else {}
+        text = choice_text(choice)
+        if not text.strip() or choice.get("finish_reason") == "length":
+            tried.append(f"{name}: ответ не поместился в {PREFLIGHT_MAX_TOKENS} токенов")
+        elif "<think>" in text or "</think>" in text:
+            tried.append(f"{name}: рассуждение не отделено от ответа (на сервере нет reasoning parser)")
+        else:
+            return name, {"default": before, "minimal": result.usage.get("completion_tokens")}
+    client.extra_body = original
+    raise ThinkingError("рассуждения не удалось сократить (" + "; ".join(tried) + ")")

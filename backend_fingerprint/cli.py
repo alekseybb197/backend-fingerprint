@@ -376,9 +376,10 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--rate-limit-wait", type=_positive, default=300.0,
                         help="сколько секунд один запрос может ждать снятия 429 (по умолчанию 300)")
         sp.add_argument("--extra-body", help="JSON-объект дополнительных параметров запроса")
-        sp.add_argument("--thinking", choices=["off", "as-is"], default="off",
-                        help="off (по умолчанию) — отключить рассуждения и проверить, что они отключены; "
-                             "as-is — ничего не менять. Режим, заданный в --extra-body, сильнее")
+        sp.add_argument("--thinking", choices=["auto", "off", "minimal", "as-is"], default="auto",
+                        help="auto (по умолчанию) — отключить рассуждения, а если нельзя — сократить; "
+                             "off — только отключить, иначе ошибка; minimal — сократить (reasoning_effort=low) "
+                             "и дать запас max_tokens; as-is — ничего не менять. Режим, заданный в --extra-body, сильнее")
 
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
     endpoint_args(c, 1.0)
