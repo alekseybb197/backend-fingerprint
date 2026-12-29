@@ -67,8 +67,29 @@ def test_single_oddities_do_not_mark_snapshot():
     assert not integrity.inspect({})["damaged"]
 
 
+def test_oddities_in_one_or_two_probes_are_only_noted():
+    clean = {f"p{i}": [f"Ordinary answer {n}." for n in range(20)] for i in range(5)}
+    odd = "Нутриalementе"
+    r = integrity.inspect({**clean, "p0": clean["p0"] + [odd] * 5, "p1": clean["p1"] + [odd]})
+    assert (r["damaged"], r["localized"], r["probes"]) == (False, True, {"p0": 5, "p1": 1})
+    r = integrity.inspect({**clean, **{p: clean[p] + [odd] * 2 for p in ("p0", "p1", "p2")}})
+    assert (r["damaged"], r["localized"]) == (True, False)
+
+
+def test_localized_oddities_do_not_trigger_recheck(suite):
+    fp, state = run(suite, "one_probe")
+    d = fp.collection["integrity"]
+    assert d["localized"] and set(d["probes"]) == {"s0"} and "parallel" not in d
+    assert fp.collection["concurrency"] == 4 and max(state["peak"]) == 4
+    assert any("свойство модели" in n for n in fp.notices)
+    ref, _ = run(suite, "never", trusted=True)
+    check = check_integrity(fp, ref)
+    assert check.status == "pass" and "s0" in check.detail
+
+
 def provider(mode: str):
-    """mode: load — портит ответы только при параллельных запросах, always — всегда, never — никогда."""
+    """mode: load — портит ответы только при параллельных запросах, always — всегда, never — никогда,
+    one_probe — всегда, но только в пробе s0."""
     inner, state = fake_transport(0), {"now": 0, "n": 0, "peak": []}
 
     async def handler(req: httpx.Request) -> httpx.Response:
@@ -80,9 +101,10 @@ def provider(mode: str):
         await asyncio.sleep(0)
         res = inner.handler(req)
         state["now"] -= 1
-        if body.get("temperature") == 1.0 and not body.get("stream"):
+        only_here = mode != "one_probe" or body["messages"][-1]["content"].endswith("probe 0")
+        if body.get("temperature") == 1.0 and not body.get("stream") and only_here:
             state["n"] += 1
-            if state["n"] % 5 == 0 and (mode == "always" or mode == "load" and busy):
+            if state["n"] % 5 == 0 and (mode in ("always", "one_probe") or mode == "load" and busy):
                 data = json.loads(res.content)
                 data["choices"][0]["message"]["content"] = "The lastымеховым мехом"
                 return httpx.Response(200, json=data)

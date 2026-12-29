@@ -356,7 +356,7 @@ def check_integrity(c: Fingerprint, r: Fingerprint) -> CheckResult:
         return CheckResult(name="integrity", status="skip", detail="нет семплов")
     mine, theirs = integrity.inspect(c.samples), integrity.inspect(r.samples)
     parallel = (c.collection.get("integrity") or {}).get("parallel")
-    metrics = {k: mine[k] for k in ("flagged", "total", "reasons", "examples")}
+    metrics = {k: mine[k] for k in ("flagged", "total", "reasons", "probes", "examples")}
     metrics.update(reference_flagged=theirs["flagged"], reference_total=theirs["total"])
     problems = []
     if mine["damaged"] and (not theirs["damaged"] or integrity.more_damaged(mine, theirs)):
@@ -370,6 +370,7 @@ def check_integrity(c: Fingerprint, r: Fingerprint) -> CheckResult:
     if problems:
         return CheckResult(name="integrity", status="warn", metrics=metrics, detail="; ".join(problems))
     detail = ("ответы испорчены в той же мере, что у эталона" if mine["damaged"]
+              else integrity.describe_localized(mine) if mine["localized"]
               else f"порчи ответов не видно: подозрительных {mine['flagged']} из {mine['total']}")
     return CheckResult(name="integrity", status="pass", metrics=metrics, detail=detail)
 

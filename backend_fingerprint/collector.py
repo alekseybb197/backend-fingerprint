@@ -379,6 +379,8 @@ async def collect(
                         return again
                     fp.notices.append("повторный снимок с concurrency=1 неполон, оставлен первый")
             fp.notices.insert(0, integrity.describe(damage))
+        elif damage["localized"]:
+            fp.notices.append(integrity.describe_localized(damage))
 
     # llama.cpp не отдаёт logprobs, если первый токен — неполный символ UTF-8 (эмодзи).
     # При temperature=0 это повторяется всегда: свойство endpoint, а не сбой сбора.

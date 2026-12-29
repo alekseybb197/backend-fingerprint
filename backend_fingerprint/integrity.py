@@ -14,6 +14,9 @@ from typing import Any
 # Доля и число подозрительных ответов, с которых снимок считается испорченным.
 MIN_FLAGGED = 3
 MIN_SHARE = 0.02
+# Сбой сервера задевает разные пробы. Если всё собрано в одной-двух, это скорее свойство модели:
+# например, Qwen4 смешивает языки в русской пробе при temperature=1.
+MIN_PROBES = 3
 MAX_EXAMPLES = 5
 EXAMPLE_CHARS = 160
 # Порог и наименьшая длина фрагмента для поиска текста другой пробы (подобраны на снимках, ADR-0008).
@@ -108,6 +111,9 @@ def inspect(samples: dict[str, list[str]]) -> dict[str, Any]:
             reasons["текст другой пробы" if reason.startswith("текст пробы ") else reason] += 1
             examples.append({"probe": pid, "reason": reason, "text": " ".join(text.split())[:EXAMPLE_CHARS]})
     flagged = len(examples)
+    probes = Counter(e["probe"] for e in examples)
+    enough = bool(total) and flagged >= MIN_FLAGGED and flagged / total >= MIN_SHARE
+    spread = len(probes) >= min(MIN_PROBES, len(samples))
     # Примеры берём из разных проб, а не подряд из первой.
     seen: Counter[str] = Counter()
     order = []
@@ -117,7 +123,9 @@ def inspect(samples: dict[str, list[str]]) -> dict[str, Any]:
     return {
         "flagged": flagged,
         "total": total,
-        "damaged": flagged >= MIN_FLAGGED and flagged / total >= MIN_SHARE if total else False,
+        "damaged": enough and spread,
+        "localized": enough and not spread,
+        "probes": dict(probes.most_common()),
         "reasons": dict(reasons.most_common()),
         "examples": [e for *_, e in sorted(order, key=lambda x: x[:2])[:MAX_EXAMPLES]],
     }
@@ -140,6 +148,12 @@ def describe(damage: dict[str, Any]) -> str:
     if "concurrency" in damage:
         text += f" при concurrency={damage['concurrency']}"
     return f"{text} ({reasons})"
+
+
+def describe_localized(damage: dict[str, Any]) -> str:
+    where = ", ".join(f"{p} ×{n}" for p, n in damage["probes"].items())
+    return (f"подозрительных ответов {damage['flagged']} из {damage['total']}, но только в пробах {where}: "
+            "похоже на свойство модели, а не на сбой сервера")
 
 
 def describe_recheck(parallel: dict[str, Any], serial: dict[str, Any]) -> str:
