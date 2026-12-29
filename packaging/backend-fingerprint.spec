@@ -3,15 +3,9 @@
 # Запуск: scripts/build.sh  (или ./venv/bin/pyinstaller --clean --noconfirm packaging/backend-fingerprint.spec)
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules
-
 ROOT = Path(SPECPATH).parent
 
-# uvicorn подгружает протоколы, циклы и lifespan по строковым именам — статический анализ их не видит.
-hidden = collect_submodules("uvicorn") + [
-    "backend_fingerprint.service",
-    "backend_fingerprint.catalog",
-]
+hidden = ["backend_fingerprint.catalog"]
 
 a = Analysis(
     [str(ROOT / "packaging" / "entry.py")],
@@ -19,7 +13,6 @@ a = Analysis(
     datas=[(str(ROOT / "backend_fingerprint" / "suites" / "*.yaml"), "backend_fingerprint/suites")],
     hiddenimports=hidden,
     # transformers/torch не включаем: бинарник был бы на гигабайты больше.
-    # Проверка токенов в прокси-режиме в такой сборке отключается (см. README).
     excludes=["tkinter", "pytest", "_pytest", "transformers", "torch", "tensorflow", "IPython",
               "matplotlib", "PIL", "scipy", "pandas", "PyInstaller"],
     noarchive=False,

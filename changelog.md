@@ -1,5 +1,48 @@
 # Changelog
 
+## v0.5.1 — 2026-12-29
+
+- Версия перешла на префикс `v` (`v0.5.1`); `--version` выводит `backend-fingerprint v0.5.1`.
+- Исправлено: в `docs/guide.md` убрано упоминание несуществующей команды `library resolve`;
+  сверка `--help` всех команд/подкоманд с документацией выполнена (`serve` отсутствует, опции
+  и умолчания совпадают).
+- Исправлено: пустые ответы модели с рассуждениями (исчерпан `max_tokens`, `content=null`, HTTP 200)
+  попадали в выборки `samples`/`behavior`; теперь сборщик сохраняет `finish_reason`-политику
+  (`collection.blank_policy`), отбрасывает потери данных и отличает их от осознанно пустого ответа
+  (`finish_reason=stop` без рассуждения), пишет ошибки/заметки и долю ответов с рассуждением
+  (`collection.reasoning_share`).
+- Исправлено: клиент понимает оба имени поля рассуждения в ответах и SSE (`reasoning` и
+  `reasoning_content`; vLLM переименовал поле).
+- Исправлено: `lp`-проба без logprobs во всех повторах считается свойством endpoint (`notices`),
+  а не ошибкой сбора; массовая потеря по-прежнему ловится порогом покрытия.
+- Исправлено: пустые ответы старых снимков (без `blank_policy`) отбрасываются при загрузке с заметкой;
+  `char_ngrams` даёт признак пустому тексту, чтобы одинаково пустые выборки имели нулевое расстояние.
+- `compare` предупреждает о разном режиме рассуждений по `reasoning_share`; `behavior` учитывает
+  покрытие плана; `stability` считает полноту по `min_probe_coverage`.
+- Тесты `tests/test_blank_outputs.py`.
+- Рассуждения отключаются по умолчанию (`--thinking off`, в `models.yaml` и конфиге сервиса
+  `thinking: off`): новый модуль `thinking.py` подбирает рабочий способ (`chat_template_kwargs`,
+  `enable_thinking`, `thinking.type`, `reasoning_effort`) и проверяет результат пробным запросом;
+  режим входит в контекст сравнения, заданный в `extra_body` пользователем параметр сильнее.
+  Сервис наследует режим сбора эталона; `--thinking as-is` отключает автоподбор.
+- Тесты `tests/test_thinking.py`.
+- Устойчивость к ограничению частоты запросов (429): общий ограничитель темпа `ratelimit.py`
+  (пауза по `retry-after`/`retry-after-ms`, адаптивное снижение темпа с восстановлением, бюджет
+  ожидания `rate_limit_wait_s`), повторы и для потоковых запросов, отдельная обработка
+  `insufficient_quota`; опции `--rpm`/`--rate-limit-wait`, поля `rpm`/`rate_limit_wait_s`
+  в `models.yaml` и конфиге сервиса; при 429 счётчик `collection.rate_limited` и заметка.
+- Тесты `tests/test_rate_limit.py`.
+- Удалён режим `serve` (HTTP-сервис с планировщиком, Prometheus-метриками, REST API отчётов и
+  прокси-режимом): удалены `backend_fingerprint/service.py`, команда `serve` из CLI,
+  `tests/test_service.py`, `config.example.yaml`, `deploy/alerts.yaml`, корневой `Dockerfile`;
+  из `requirements-runtime.txt`/`requirements.txt` и `venv` убраны `fastapi`, `starlette`, `uvicorn`,
+  `prometheus_client` и их зависимости (`click`, `opentelemetry-api`, `annotated-doc`); spec
+  PyInstaller больше не тащит `uvicorn`/`service`; фейковый провайдер в тестах переведён на
+  `httpx.MockTransport` без FastAPI. Регулярные аудиты — через `scan`/`compare` по cron/CI
+  (раздел 9 `docs/guide.md`), обоснование — `docs/adr/0005-remove-serve.md`. Обновлены README,
+  `docs/guide.md`, `CLAUDE.md`; сервисные тесты удалены из `tests/test_regressions.py`,
+  `tests/test_review_corrections.py`, `tests/test_backends.py`, `tests/test_thinking.py`.
+
 ## 0.5.0 — 2026-12-28
 
 - Подключение к бэкендам в формате backend-adapter: новый модуль `backend_fingerprint/backends.py`

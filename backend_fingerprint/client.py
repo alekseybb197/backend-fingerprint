@@ -10,19 +10,33 @@ import asyncio
 import json
 import random
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from backend_fingerprint.ratelimit import RateGate, default_delay, retry_after_s
+
+T = TypeVar("T")
 RETRY_STATUSES = {408, 409, 429, 500, 502, 503, 504}
 
 
 class APIError(RuntimeError):
-    def __init__(self, status: int | None, message: str):
+    def __init__(self, status: int | None, message: str, *, retry_after: float | None = None,
+                 quota: bool = False, transport: bool = False):
         super().__init__(f"HTTP {status}: {message}" if status else message)
         self.status = status
+        self.message = message
+        self.retry_after = retry_after
+        self.quota = quota          # исчерпан баланс или квота: ждать бесполезно
+        self.transport = transport
+
+
+def _http_error(r: httpx.Response) -> APIError:
+    return APIError(r.status_code, _short(r.text), retry_after=retry_after_s(r.headers),
+                    quota=r.status_code == 429 and "insufficient_quota" in r.text)
 
 
 def sanitize_url(url: str) -> str:
@@ -64,6 +78,12 @@ def choice_text(choice: dict[str, Any]) -> str:
     return msg.get("content") or ""
 
 
+def reasoning_text(part: dict[str, Any]) -> str:
+    """Рассуждение из message/delta. vLLM переименовал reasoning_content в reasoning;
+    шлюзы встречаются с любым из имён и с обоими сразу, поэтому берётся первое непустое."""
+    return part.get("reasoning") or part.get("reasoning_content") or ""
+
+
 @dataclass
 class StreamResult:
     text: str
@@ -86,12 +106,16 @@ class ChatClient:
         max_retries: int = 4,
         extra_body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
+        rpm: float | None = None,
+        rate_limit_wait_s: float = 300.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout_s = timeout_s
         self.max_retries = max_retries
+        self.gate = RateGate(rpm)
+        self.rate_limit_wait_s = rate_limit_wait_s
         self.extra_body = dict(extra_body or {})
         self.extra_headers = dict(extra_headers or {})
         self._http = http or httpx.AsyncClient(timeout=timeout_s)
@@ -120,56 +144,74 @@ class ChatClient:
         body["messages"] = messages
         return body
 
-    async def _backoff(self, attempt: int, retry_after: str | None) -> None:
-        delay: float
-        try:
-            delay = min(float(retry_after), 60.0) if retry_after else -1.0
-        except ValueError:
-            delay = -1.0
-        if delay < 0:
-            delay = min(30.0, 0.5 * 2**attempt) * (0.5 + random.random())
+    async def _backoff(self, attempt: int, retry_after: float | None) -> None:
+        delay = min(retry_after, 60.0) if retry_after is not None else (
+            min(30.0, 0.5 * 2**attempt) * (0.5 + random.random()))
         await asyncio.sleep(delay)
+
+    async def _with_retries(self, send: Callable[[], Awaitable[T]]) -> T:
+        """Общая политика повторов. 429 считается отдельно от сбоев: это не поломка,
+        и ограничен он временем ожидания, а не числом попыток."""
+        failures = throttled = 0
+        started = time.monotonic()
+        while True:
+            sent_at = await self.gate.wait()
+            try:
+                result = await send()
+            except APIError as e:
+                if self.max_retries == 0:
+                    raise
+                if e.status == 429 and not e.quota:
+                    delay = e.retry_after if e.retry_after is not None else default_delay(throttled)
+                    waited = time.monotonic() - started
+                    if waited + delay > self.rate_limit_wait_s:
+                        raise APIError(429, f"{e.message} (ожидание {waited:.0f} с, нужно ещё {delay:.0f} с, "
+                                            f"предел {self.rate_limit_wait_s:.0f} с)") from None
+                    throttled += 1
+                    self.gate.penalize(sent_at, delay)
+                    continue
+                retryable = e.transport or (e.status in RETRY_STATUSES and not e.quota)
+                if not retryable or failures >= self.max_retries:
+                    raise
+                await self._backoff(failures, e.retry_after)
+                failures += 1
+                continue
+            self.gate.success()
+            return result
 
     async def chat(self, messages: list[dict[str, Any]], **params: Any) -> ChatResult:
         body = self._body(messages, params)
+        return await self._with_retries(lambda: self._chat_once(body))
+
+    async def _chat_once(self, body: dict[str, Any]) -> ChatResult:
         url = f"{self.base_url}/chat/completions"
-        last: APIError = APIError(None, "no attempts made")
-        for attempt in range(self.max_retries + 1):
-            t0 = time.perf_counter()
-            try:
-                r = await self._http.post(url, json=body, headers=self._headers(), timeout=self.timeout_s)
-            except httpx.TransportError as e:
-                last = APIError(None, f"transport error: {type(e).__name__}")
-                if attempt < self.max_retries:
-                    await self._backoff(attempt, None)
-                continue
-            dt = time.perf_counter() - t0
-            if r.status_code in RETRY_STATUSES and attempt < self.max_retries:
-                last = APIError(r.status_code, _short(r.text))
-                await self._backoff(attempt, r.headers.get("retry-after"))
-                continue
-            if r.status_code >= 400:
-                raise APIError(r.status_code, _short(r.text))
-            try:
-                data = r.json()
-            except ValueError:
-                raise APIError(r.status_code, "invalid JSON in response") from None
-            if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
-                raise APIError(r.status_code, "unexpected response shape (no choices)")
-            return ChatResult(data, dt)
-        raise last
+        t0 = time.perf_counter()
+        try:
+            r = await self._http.post(url, json=body, headers=self._headers(), timeout=self.timeout_s)
+        except httpx.TransportError as e:
+            raise APIError(None, f"transport error: {type(e).__name__}", transport=True) from None
+        dt = time.perf_counter() - t0
+        if r.status_code >= 400:
+            raise _http_error(r)
+        try:
+            data = r.json()
+        except ValueError:
+            raise APIError(r.status_code, "invalid JSON in response") from None
+        if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
+            raise APIError(r.status_code, "unexpected response shape (no choices)")
+        return ChatResult(data, dt)
 
     async def chat_stream(self, messages: list[dict[str, Any]], **params: Any) -> StreamResult:
         body = self._body(messages, params)
         body["stream"] = True
         body.setdefault("stream_options", {"include_usage": True})
         try:
-            return await self._stream_once(body)
+            return await self._with_retries(lambda: self._stream_once(body))
         except APIError as e:
             # Часть провайдеров не знает stream_options и отвечает 400.
             if e.status in (400, 422) and "stream_options" in body:
                 body.pop("stream_options")
-                return await self._stream_once(body)
+                return await self._with_retries(lambda: self._stream_once(body))
             raise
 
     async def _stream_once(self, body: dict[str, Any]) -> StreamResult:
@@ -183,7 +225,7 @@ class ChatClient:
             async with self._http.stream("POST", url, json=body, headers=self._headers(), timeout=self.timeout_s) as r:
                 if r.status_code >= 400:
                     await r.aread()
-                    raise APIError(r.status_code, _short(r.text))
+                    raise _http_error(r)
                 async for line in r.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -199,13 +241,12 @@ class ChatClient:
                         completion_tokens = int(usage["completion_tokens"])
                     for ch in obj.get("choices") or []:
                         delta = ch.get("delta") or {}
-                        # reasoning_content — у моделей с рассуждениями (DeepSeek-R1, Qwen3 и т.п.)
-                        piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                        piece = reasoning_text(delta) + (delta.get("content") or "")
                         if piece:
                             if ttft is None:
                                 ttft = time.perf_counter() - t0
                             parts.append(piece)
                             chunks += 1
         except httpx.TransportError as e:
-            raise APIError(None, f"transport error: {type(e).__name__}") from None
+            raise APIError(None, f"transport error: {type(e).__name__}", transport=True) from None
         return StreamResult("".join(parts), ttft, time.perf_counter() - t0, chunks, completion_tokens)

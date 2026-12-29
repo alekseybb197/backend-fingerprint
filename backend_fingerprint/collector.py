@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
 import random
 import secrets
+from collections import Counter
 from typing import Any
 
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
-from backend_fingerprint.fingerprint import Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
+from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite
+from backend_fingerprint.thinking import ThinkingMode, choice_thinks, disable_thinking, user_controls_thinking
 
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
@@ -19,13 +22,19 @@ MAX_ERRORS_KEPT = 200
 UNSUPPORTED_STATUSES = {400, 404, 422, 501}
 
 
-def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any]) -> tuple[dict[str, str], str]:
+def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any],
+                         thinking_off: bool = False) -> tuple[dict[str, str], str]:
     """Связывает пробы с дополнительными параметрами запроса, не сохраняя их значения.
 
     Пустой extra_body оставляет старые хеши неизменными для совместимости со
     снимками schema_version=1. Непустой контекст обязан совпасть, иначе пробы
     не участвуют в сравнении.
+
+    thinking_off входит в контекст как режим, а не как параметр запроса: эталон с vLLM
+    и кандидат у провайдера с другим способом отключения остаются сопоставимыми.
     """
+    if thinking_off:
+        extra_body = {"extra_body": extra_body, "thinking": "off"}
     canonical = json.dumps(extra_body, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     context_hash = hashlib.sha256(canonical.encode()).hexdigest()
     if not extra_body:
@@ -72,10 +81,19 @@ async def collect(
     trusted: bool = False,
     concurrency: int = 4,
     rng: random.Random | None = None,
+    thinking: ThinkingMode = "as-is",
 ) -> Fingerprint:
     rng = rng or random.Random(secrets.randbits(64))
+    # Копия: подобранный параметр не должен остаться в клиенте и сойти за пользовательский
+    # при следующем сборе (stability снимает несколько отпечатков одним клиентом).
+    client = copy.copy(client)
+    user_extra = client.extra_body
+    if user_controls_thinking(user_extra):
+        thinking = "as-is"  # режим задан явно и уже входит в контекст через extra_body
+    thinking_via = await disable_thinking(client) if thinking == "off" else None
     sem = asyncio.Semaphore(max(1, concurrency))
-    probe_hashes, context_hash = bind_request_context(suite.probe_hashes(), client.extra_body)
+    probe_hashes, context_hash = bind_request_context(
+        suite.probe_hashes(), user_extra, thinking_off=thinking == "off")
     fp = Fingerprint(
         id=new_fingerprint_id(label),
         label=label,
@@ -86,9 +104,35 @@ async def collect(
         suite_sha256=suite.sha256(),
         probe_hashes=probe_hashes,
         context_sha256=context_hash,
-        collection={"concurrency": max(1, concurrency)},
+        collection={"concurrency": max(1, concurrency), "thinking": thinking,
+                    **({"thinking_via": thinking_via} if thinking_via else {})},
     )
     raw_tok: dict[str, int] = {}
+    # Пустой ответ бывает двух видов. finish_reason=stop без рассуждения — модель сама
+    # завершила ответ, это наблюдение. Всё остальное (length, рассуждение без ответа,
+    # неизвестная причина) — потеря данных, и в выборку она не попадает.
+    fp.collection["blank_policy"] = BLANK_POLICY
+    lp_empty: Counter[str] = Counter()
+    reasoning_seen = 0
+    totals: Counter[str] = Counter()
+    blanks: dict[str, Counter[str]] = {}
+
+    def keep_texts(kind: str, pid: str, choices: list[dict[str, Any]]) -> list[str]:
+        nonlocal reasoning_seen
+        key, kept = f"{kind}:{pid}", []
+        for ch in choices:
+            totals[key] += 1
+            text = choice_text(ch)
+            thought = choice_thinks(ch)
+            reasoning_seen += thought
+            if text.strip() or (ch.get("finish_reason") == "stop" and not thought):
+                kept.append(text)
+                continue
+            reason = f"finish_reason={ch.get('finish_reason')}"
+            if thought:
+                reason += ", есть рассуждение"
+            blanks.setdefault(key, Counter())[reason] += 1
+        return kept
 
     def err(msg: str) -> None:
         if len(fp.errors) < MAX_ERRORS_KEPT:
@@ -211,14 +255,19 @@ async def collect(
             if parsed:
                 fp.logprobs.setdefault(pid, []).append(parsed)
             else:
-                err(f"lp:{pid}: пустые logprobs")
+                lp_empty[pid] += 1
         elif kind == "smp":
             if not res.choices:
                 err(f"smp:{pid}: пустой список choices")
                 return
-            fp.samples.setdefault(pid, []).extend(choice_text(c) for c in res.choices)
+            if texts := keep_texts(kind, pid, res.choices):
+                fp.samples.setdefault(pid, []).extend(texts)
         elif kind == "beh":
-            fp.behavior.setdefault(pid, []).append(res.text)
+            if not res.choices:
+                err(f"beh:{pid}: пустой список choices")
+                return
+            if texts := keep_texts(kind, pid, res.choices[:1]):
+                fp.behavior.setdefault(pid, []).extend(texts)
         elif (probe := diagnostic_probes.get((kind, pid))) is not None:
             if not res.choices:
                 err(f"{kind}:{pid}: пустой список choices")
@@ -238,6 +287,33 @@ async def collect(
             fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append(text)
 
     await asyncio.gather(*(run(j) for j in jobs))
+
+    # llama.cpp не отдаёт logprobs, если первый токен — неполный символ UTF-8 (эмодзи).
+    # При temperature=0 это повторяется всегда: свойство endpoint, а не сбой сбора.
+    # max_tokens поднимать нельзя: первой в списке окажется уже другая позиция.
+    # Массовую потерю по-прежнему ловит порог покрытия.
+    for pid, n in sorted(lp_empty.items()):
+        if pid in fp.logprobs:
+            err(f"lp:{pid}: пустые logprobs в части повторов ({n})")
+        else:
+            fp.notices.append(f"lp:{pid}: endpoint не вернул logprobs ни в одном повторе ({n}), проба исключена")
+    if totals:
+        fp.collection["reasoning_share"] = round(reasoning_seen / sum(totals.values()), 4)
+
+    if thinking == "off" and reasoning_seen:
+        err(f"рассуждения отключены, но встретились в {reasoning_seen} из {sum(totals.values())} ответов")
+
+    for key, reasons in sorted(blanks.items()):
+        lost = sum(reasons.values())
+        why = "; ".join(f"{r} ×{n}" for r, n in reasons.most_common())
+        msg = f"{key}: пустых ответов {lost}/{totals[key]} ({why})"
+        if lost == totals[key]:
+            err(msg)
+        else:
+            fp.notices.append(msg)
+    if any(sum(r.values()) == totals[k] for k, r in blanks.items()):
+        fp.notices.append("ответы без текста: вероятно, модель рассуждает и не укладывается в max_tokens — "
+                          "отключите рассуждения (--thinking off или --extra-body) или увеличьте max_tokens в наборе проб")
 
     if fp.tokenizer_baseline is not None:
         fp.tokenizer_deltas = {k: v - fp.tokenizer_baseline for k, v in sorted(raw_tok.items())}
@@ -264,6 +340,11 @@ async def collect(
                 fp.latency.tps.append(round(max(sr.completion_tokens - 1, 0) / gen_s, 2))
             fp.latency.ttft_ms.append(round(sr.ttft_s * 1000, 2))
             fp.latency.total_ms.append(round(sr.total_s * 1000, 2))
+
+    if client.gate.hits:
+        fp.collection["rate_limited"] = client.gate.hits
+        fp.notices.append(f"endpoint ограничивал частоту запросов: 429 получен {client.gate.hits} раз, "
+                          "запросы повторены; уменьшите --rpm или --concurrency")
 
     # Оставляем в probe_hashes только пробы, по которым реально есть данные,
     # плюс служебные ключи — чтобы сравнение не принимало «пустые» пробы за общие.

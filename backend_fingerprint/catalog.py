@@ -27,6 +27,7 @@ from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Report, Thresholds, compare, fingerprint_distance, identify
 from backend_fingerprint.fingerprint import Fingerprint, Library
 from backend_fingerprint.probes import load_suite
+from backend_fingerprint.thinking import ThinkingMode
 
 log = logging.getLogger(__name__)
 LABEL_RE = re.compile(r"^[^\x00-\x1f]{1,120}$")
@@ -38,6 +39,8 @@ class EndpointSpec(BaseModel):
     base_url: str
     api_key_env: str | None = None  # имя переменной окружения; сам ключ в файле не хранится
     timeout_s: float = Field(120.0, gt=0)
+    rpm: float | None = Field(None, gt=0)  # запросов в минуту на одну модель
+    rate_limit_wait_s: float = Field(300.0, gt=0)
 
 
 class ModelSpec(BaseModel):
@@ -49,6 +52,7 @@ class ModelSpec(BaseModel):
     # Не задан — сравнение с ближайшим доверенным эталоном.
     reference: str | None = None
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    thinking: ThinkingMode | None = None  # не задан — берётся из defaults
     suite: str | None = None
     probe_fraction: float | None = Field(None, gt=0.0, le=1.0)
     concurrency: int | None = Field(None, ge=1, le=64)
@@ -63,6 +67,7 @@ class ModelSpec(BaseModel):
 
 class ScanDefaults(BaseModel):
     suite: str = "default"
+    thinking: ThinkingMode = "off"
     probe_fraction: float = Field(1.0, gt=0.0, le=1.0)
     concurrency: int = Field(4, ge=1, le=64)
 
@@ -124,9 +129,11 @@ async def _collect_one(cfg: ScanConfig, spec: ModelSpec, *, http_factory: HttpFa
     suite = suite.subset(spec.probe_fraction or cfg.defaults.probe_fraction, rng)
     http = http_factory() if http_factory else None
     async with ChatClient(ep.base_url, spec.model, api_key, http=http, own_http=True,
-                          timeout_s=ep.timeout_s, extra_body=spec.extra_body) as client:
+                          timeout_s=ep.timeout_s, extra_body=spec.extra_body,
+                          rpm=ep.rpm, rate_limit_wait_s=ep.rate_limit_wait_s) as client:
         return await collect(client, suite, label=spec.label, trusted=spec.trusted,
-                             concurrency=spec.concurrency or cfg.defaults.concurrency, rng=rng)
+                             concurrency=spec.concurrency or cfg.defaults.concurrency, rng=rng,
+                             thinking=spec.thinking or cfg.defaults.thinking)
 
 
 async def scan(

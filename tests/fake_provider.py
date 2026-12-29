@@ -10,15 +10,13 @@
 """
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import math
 import re
 
+import httpx
 import numpy as np
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
 
 VOCAB = [" the", " a", " robot", " cat", " dog", " red", " blue", " green", " 42", " 7", " Paris", " and",
          " of", " to", " is", " was", " quick", " lazy", " fox", " code", " Go", " func", " return", " true",
@@ -67,8 +65,8 @@ def _log_softmax(x: np.ndarray) -> np.ndarray:
     return x - np.log(np.exp(x).sum())
 
 
-def create_fake_app(seed: int = 0) -> FastAPI:
-    app = FastAPI()
+def fake_transport(seed: int = 0) -> httpx.MockTransport:
+    """Транспорт httpx поверх той же логики без веб-фреймворка (тесты не тянут fastapi)."""
     live = np.random.default_rng(seed)
 
     def generate(m: dict, prompt: str, temp: float, max_t: int, top_k: int | None):
@@ -88,13 +86,12 @@ def create_fake_app(seed: int = 0) -> FastAPI:
             toks.append(VOCAB[idx])
         return toks, first_lp
 
-    @app.post("/v1/chat/completions")
-    async def chat(req: Request):
-        body = await req.json()
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
         requested_model = body.get("model")
         m = MODELS.get(requested_model)
         if m is None:
-            raise HTTPException(404, "model not found")
+            return httpx.Response(404, json={"detail": "model not found"})
         if requested_model == "alpha-mix":
             # Тот же tokenizer и chat template, но 50% запросов уходит на «квантизацию».
             m = MODELS["alpha-q" if live.random() < 0.5 else "alpha"]
@@ -110,27 +107,24 @@ def create_fake_app(seed: int = 0) -> FastAPI:
         if body.get("stream"):
             toks, _ = generate(m, prompt, temp, max_t, None)
             include_usage = (body.get("stream_options") or {}).get("include_usage")
-
-            async def sse():
-                for t in toks:
-                    await asyncio.sleep(0)
-                    yield f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': t}}]})}\n\n"
-                if include_usage:
-                    yield f"data: {json.dumps({'choices': [], 'usage': {'prompt_tokens': pt, 'completion_tokens': len(toks)}})}\n\n"
-                yield "data: [DONE]\n\n"
-
-            return StreamingResponse(sse(), media_type="text/event-stream")
+            events = [f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': t}}]})}\n\n" for t in toks]
+            if include_usage:
+                events.append(f"data: {json.dumps({'choices': [], 'usage': {'prompt_tokens': pt, 'completion_tokens': len(toks)}})}\n\n")
+            events.append("data: [DONE]\n\n")
+            return httpx.Response(200, text="".join(events), headers={"content-type": "text/event-stream"})
 
         choices, ct = [], 0
         for i in range(int(body.get("n", 1))):
             toks, first_lp = generate(m, prompt, temp, max_t, top_k)
             ct += len(toks)
             ch = {"index": i, "message": {"role": "assistant", "content": prefix + "".join(toks)},
-                  "finish_reason": "length"}
+                  # 512 токенов запрашивает только проверка рассуждений: обычная модель завершает ответ сама
+                  "finish_reason": "stop" if max_t >= 512 else "length"}
             if top_k:
                 ch["logprobs"] = {"content": [first_lp]}
             choices.append(ch)
-        return {"id": "x", "object": "chat.completion", "model": body["model"], "choices": choices,
-                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
+        return httpx.Response(200, json={"id": "x", "object": "chat.completion", "model": body["model"],
+                                         "choices": choices,
+                                         "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}})
 
-    return app
+    return httpx.MockTransport(handler)

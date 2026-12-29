@@ -1,4 +1,4 @@
-"""CLI: collect / compare / identify / scan / library / suites / serve."""
+"""CLI: collect / compare / identify / scan / library / suites / backends."""
 from __future__ import annotations
 
 import argparse
@@ -16,11 +16,12 @@ from backend_fingerprint import __version__
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
-from backend_fingerprint.client import ChatClient
+from backend_fingerprint.client import APIError, ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
 from backend_fingerprint.fingerprint import Fingerprint, Library
 from backend_fingerprint.probes import builtin_suites, load_suite
+from backend_fingerprint.thinking import ThinkingError
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
 
@@ -106,8 +107,10 @@ def _endpoint_args(a: argparse.Namespace):
 
 async def _collect(a: argparse.Namespace) -> int:
     suite, base_url, model, api_key, extra = _endpoint_args(a)
-    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
-        fp = await collect(client, suite, label=a.label, trusted=a.trusted, concurrency=a.concurrency)
+    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
+                          rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
+        fp = await collect(client, suite, label=a.label, trusted=a.trusted, concurrency=a.concurrency,
+                           thinking=a.thinking)
     out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
     if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
         out = out / f"{fp.id}.json"
@@ -225,8 +228,10 @@ async def _stability(a: argparse.Namespace) -> int:
     suite.latency = None
     if not any((suite.tokenizer, suite.logprobs, suite.sampling)):
         raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
-    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
-        fps = [await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency)
+    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
+                          rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
+        fps = [await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency,
+                           thinking=a.thinking)
                for i in range(a.runs)]
     result = summarize(fps, a.threshold)
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -333,18 +338,14 @@ def _backends_check(a: argparse.Namespace) -> int:
     return 1 if res.errors else 0
 
 
-def _serve(a: argparse.Namespace) -> int:
-    import uvicorn
-    from backend_fingerprint.service import create_app, load_config
-    cfg = load_config(a.config)
-    if a.root is not None:
-        cfg = cfg.model_copy(update={"root": a.root})
-    app = create_app(cfg)
-    uvicorn.run(app, host=a.host, port=a.port, log_level=a.log_level)
-    return 0
-
-
 # --- парсер -----------------------------------------------------------------
+
+def _positive(raw: str) -> float:
+    value = float(raw)
+    if not 0 < value < float("inf"):
+        raise argparse.ArgumentTypeError("нужно число больше нуля")
+    return value
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="backend-fingerprint", description="Отпечатки LLM и обнаружение подмены модели")
@@ -371,7 +372,13 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--concurrency", type=int, default=4)
         sp.add_argument("--probe-fraction", type=float, default=fraction)
         sp.add_argument("--timeout", type=float, default=120.0)
+        sp.add_argument("--rpm", type=_positive, help="не больше N запросов в минуту (без ключа темп подбирается по 429)")
+        sp.add_argument("--rate-limit-wait", type=_positive, default=300.0,
+                        help="сколько секунд один запрос может ждать снятия 429 (по умолчанию 300)")
         sp.add_argument("--extra-body", help="JSON-объект дополнительных параметров запроса")
+        sp.add_argument("--thinking", choices=["off", "as-is"], default="off",
+                        help="off (по умолчанию) — отключить рассуждения и проверить, что они отключены; "
+                             "as-is — ничего не менять. Режим, заданный в --extra-body, сильнее")
 
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
     endpoint_args(c, 1.0)
@@ -460,13 +467,6 @@ def build_parser() -> argparse.ArgumentParser:
     bc = bsub.add_parser("check", help="офлайн-проверка корня и конфига")
     bc.add_argument("--json", action="store_true")
     root_arg(bc)
-
-    s = sub.add_parser("serve", help="запустить сервис")
-    s.add_argument("--config", required=True)
-    s.add_argument("--root", default=None, help="корень настроек бэкендов для целей с backend")
-    s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8088)
-    s.add_argument("--log-level", default="info")
     return p
 
 
@@ -502,10 +502,8 @@ def main(argv: list[str] | None = None) -> int:
             return _compare_cmd(a.candidate, a.reference, a)
         if a.cmd == "suites":
             return _suites(a)
-        if a.cmd == "backends":
-            return _backends_list(a) if a.bcmd == "list" else _backends_check(a)
-        return _serve(a)
-    except CLIError as e:
+        return _backends_list(a) if a.bcmd == "list" else _backends_check(a)
+    except (CLIError, ThinkingError, APIError) as e:
         print(f"ошибка: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

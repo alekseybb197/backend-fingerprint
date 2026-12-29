@@ -61,6 +61,8 @@ def topk_js(p: dict[str, float], q: dict[str, float]) -> tuple[float, float]:
 
 def char_ngrams(text: str, n: int = 3) -> Counter[str]:
     t = f" {text.lower()} "
+    if len(t) < n:  # пустой текст: без своего признака он не был бы похож даже на себя
+        return Counter([t])
     return Counter(t[i : i + n] for i in range(max(len(t) - n + 1, 0)))
 
 

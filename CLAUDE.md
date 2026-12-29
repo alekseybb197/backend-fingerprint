@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0004`.
+Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0005`.
 
 ## Структура
 
@@ -11,8 +11,7 @@
 - `backend_fingerprint/stats.py` — JS для top-k logprobs, char-ngram признаки, MMD-тест
 - `backend_fingerprint/compare.py` — проверки, вердикт, `fingerprint_distance`, identify, вывод
 - `backend_fingerprint/catalog.py` — `scan` по models.yaml, выбор эталона, матрица расстояний
-- `backend_fingerprint/cli.py` — CLI (collect, compare, identify, scan, library, suites, serve)
-- `backend_fingerprint/service.py` — FastAPI: планировщик, метрики, API, прокси
+- `backend_fingerprint/cli.py` — CLI (collect, compare, identify, scan, library, suites, backends)
 - `tests/fake_provider.py` — фейковый провайдер для тестов
 - `packaging/` — PyInstaller spec, точка входа, Dockerfile.build; `scripts/build.sh` — сборка бинарника
 

@@ -1,8 +1,8 @@
 # Руководство по настройке и сбору отпечатков
 
 Пошаговое практическое руководство: как подготовить окружение, подключиться к бэкендам,
-снять эталон, проверить провайдера, вести библиотеку отпечатков и запустить регулярные аудиты.
-Методика и обоснование порогов — в ADR `docs/adr/0001…0004`; краткая справка — в `README.md`.
+снять эталон, проверить провайдера, вести библиотеку отпечатков и настроить регулярные аудиты.
+Методика и обоснование порогов — в ADR `docs/adr/0001…0005`; краткая справка — в `README.md`.
 
 ## 1. Установка и окружение
 
@@ -18,8 +18,6 @@
 python3 -m venv venv
 ./venv/bin/pip install -r requirements-runtime.txt   # рабочие зависимости
 ./venv/bin/pip install -r requirements.txt           # плюс pytest/PyInstaller для разработки
-# опционально, для сверки токенов в прокси-режиме:
-./venv/bin/pip install transformers jinja2
 ```
 
 В готовом бинарнике вместо `./venv/bin/python -m backend_fingerprint` используется `dist/backend-fingerprint`
@@ -103,12 +101,17 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 Ключевые моменты:
 
 - `--trusted` помечает эталон как доверенный — только такие эталоны используются в сравнении
-  (недоверенный эталон даёт `inconclusive`, а сервис отклоняет его при запуске аудита).
-- `--label` — человекочитаемая метка, по ней ищутся последние снимки (`library resolve`).
+  (недоверенный эталон даёт `inconclusive`).
+- `--label` — человекочитаемая метка; по ней адресуются последние снимки (файл, `id` или `label`
+  в `compare`, `identify`, `library match/compare`, `fingerprint show`).
 - По умолчанию `--suite default` и полный набор проб (`--probe-fraction 1`). Для эталона
   не уменьшайте покрытие — от него зависит шумовой пол порогов.
-- Для «думающих» моделей зафиксируйте режим рассуждений одинаково на обеих сторонах, например
-  `--extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'`. `extra_body` входит в
+- Для «думающих» моделей рассуждения отключаются по умолчанию (`--thinking off`): способы
+  (`chat_template_kwargs`, `enable_thinking`, `thinking.type`, `reasoning_effort`) подбираются
+  по факту и проверяются пробным запросом; если отключить не удалось — сбор прерывается `ThinkingError`.
+  Режим — часть контекста сравнения, поэтому эталон и кандидат остаются сопоставимыми при разных
+  способах отключения. `--thinking as-is` ничего не меняет; параметр в `--extra-body`
+  (например `{"chat_template_kwargs":{"enable_thinking":false}}`) сильнее и сам входит в
   `context_sha256`: сравнение снимков с разным `extra_body` помечается предупреждением.
 - `system_prompt` в suite: чтобы пробы были похожи на боевой трафик (и против адаптивного
   провайдера), укажите собственный системный промпт в YAML-копии suite.
@@ -133,7 +136,9 @@ export PROVIDER_KEY=...
 `--probe-fraction 0.5` — случайное подмножество проб (не менее трёх на секцию), которое
 меняется от аудита к аудиту и затрудняет адаптивную подмену. Если endpoint не возвращает
 logprobs, это не считается ошибкой: в отпечаток пишется `notices`, а проверка `logprobs`
-будет пропущена — остаются tokenizer и MMD.
+будет пропущена — остаются tokenizer и MMD. При 429 сбор ждёт и снижает темп сам (в
+`collection.rate_limited` попадает число отказов); `--rpm N` задаёт предел запросов в минуту,
+`--rate-limit-wait` — сколько секунд один запрос может ждать снятия 429 (по умолчанию 300).
 
 ### 4.2. Сравнение с эталоном
 
@@ -262,42 +267,30 @@ export PROVIDER_X_KEY=... VENDOR_KEY=...
    межснимочный шум и частоту ложных `FAIL`.
 2. Снимите заведомо квантизованную версию (FP8/AWQ/GGUF Q4) — должен быть `fail`.
 3. Проверьте неполный сбор и смену `extra_body` — результат не должен быть молчаливым `pass`.
-4. Положите пороги в YAML и передавайте `--thresholds` (или секцию `thresholds:` в конфиге сервиса).
+4. Положите пороги в YAML и передавайте `--thresholds`.
 
 Свой набор проб — YAML по образцу `backend_fingerprint/suites/default.yaml`. **id проб менять
 нельзя**: от них зависят `probe_hashes` и сопоставимость с существующими эталонами.
 `probe_fraction` сохраняет минимум три пробы на секцию (или все, если их меньше).
 Изменения методики — сначала ADR в `docs/adr/`, потом код.
 
-## 9. Сервис с регулярными аудитами
+## 9. Регулярные аудиты (cron/CI)
+
+Отдельного сервиса нет: регулярный аудит — это запуск `scan` (или `compare`) по расписанию с
+проверкой кода выхода. Пример записи в crontab (раз в неделю в случайный по минутам момент):
 
 ```bash
-cp config.example.yaml config.yaml   # отредактировать
-export BACKEND_FINGERPRINT_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=...
-./venv/bin/python -m backend_fingerprint serve --config config.yaml --host 127.0.0.1 --port 8088
+# 0 3 * * 1  cd /opt/backend-fingerprint && set -a && source .env && set +a && \
+#   ./venv/bin/python -m backend_fingerprint scan --models models.yaml \
+#     --report tmp/scan.json --strict && notify-ok || notify-fail
 ```
 
-В `config.yaml`:
-
-- `targets`: цель задаётся `base_url` + `api_key_env` **или** `backend: <name>` (+ `root:` в конфиге
-  или `serve --root`), а также `model`, `reference`, `suite`, `interval`, `jitter`,
-  `probe_fraction`, `concurrency`, `timeout_s`, `extra_body`.
-- `library_dir`: каталог эталонов; по умолчанию `<root>/fingerprints`.
-- `thresholds`: пороги сравнения.
-- `admin_token_env`: без переменной admin API выключен.
-- `max_reports_per_target`: ограничивает число сохранённых пар отчёт–отпечаток (по умолчанию
-  очистка отключена).
-- `proxy`: прозрачный прокси к провайдеру; с подстановкой ключа (`upstream_api_key_env`) требует
-  `client_token_env`. `hf_tokenizer` нужен для сверки `prompt_tokens` (опционально, `transformers`);
-  `hf_load_timeout_s` и `hf_local_files_only` ограничивают загрузчик.
-
-API: `GET /healthz`, `GET /metrics`, `GET /api/targets`, `GET /api/library`,
-`POST /api/library/reload` (admin), `POST /api/audits/{target}` (admin),
-`GET /api/reports/{target}`, `GET /api/reports/{target}/{file}`,
-`POST /v1/chat/completions` (прокси). Планировщик использует криптостойкий jitter; первый
-плановый аудит получает стартовую задержку не больше пяти минут; критический алерт —
-`backend_fingerprint_audit_consecutive_failures >= 2` (счётчик меняется только после нового
-завершённого аудита). Пример алертов — `deploy/alerts.yaml`.
+- `--strict` даёт код 2 при любом `FAIL`; сбой сбора даёт код 1, `WARN`/неполный снимок — не тихий `pass`.
+- `--skip-existing` пропускает уже собранные метки, `--only a,b` ограничивает список моделей.
+- Для `compare` код выхода: `0` pass, `3` warn, `2` fail, `4` inconclusive, `1` ошибка.
+- `--thinking off` и `--rpm`/`--rate-limit-wait` работают так же, как в `collect`.
+- Чтобы не срабатывать на единичный шум, реагируйте на повторный `fail` (два прогона подряд);
+  при необходимости собирайте свежий снимок и сравнивайте с эталоном вручную.
 
 ## 10. Частые ошибки и диагностика
 
@@ -312,13 +305,13 @@ API: `GET /healthz`, `GET /metrics`, `GET /api/targets`, `GET /api/library`,
 - **Предупреждение о разном `suite`/`context_sha256`** — эталон и кандидат сняты с разными
   наборами проб или `extra_body`; сравнение может быть некорректным.
 - **Предупреждение параллельного `scan`** — латентность измеряется при конкуренции.
+- **429 / заметка `rate_limited`** — endpoint ограничивает частоту; уменьшите `--rpm` или
+  `--concurrency` либо увеличьте `--rate-limit-wait`, если ожидание упирается в предел.
 
 ## 11. Безопасность
 
 - Ключи — только через переменные окружения или `adapter.env`/`adapter.yaml`; в аргументы CLI
   значения не передаются, в отпечатки и отчёты не пишутся (`sanitize_url` вырезает userinfo/query).
 - `backends list/check` не показывают значения ключей.
-- Admin API выключен, пока не задан `admin_token_env`; сравнение токенов — `hmac.compare_digest`.
-- Прокси с подстановкой ключа провайдера требует `client_token_env` — иначе конфиг не загрузится.
-- Прокси не логирует содержимое запросов, только разницу счётчиков токенов.
-- По умолчанию сервис слушает `127.0.0.1`; имена файлов отчётов проверяются на path traversal.
+- Отчёты и отпечатки не содержат секретов; для cron-задач передавайте ключи через окружение
+  или `adapter.env`, а не аргументами командной строки.

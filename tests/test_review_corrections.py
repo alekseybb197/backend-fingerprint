@@ -2,13 +2,12 @@
 import asyncio
 import json
 import random
-import threading
 
 import httpx
 import yaml
 
 from conftest import FAKE_BASE, SMALL_SUITE, collect_sync, fake_http
-from backend_fingerprint import cli, service
+from backend_fingerprint import cli
 from backend_fingerprint.client import ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import (
@@ -97,44 +96,6 @@ def test_diagnostics_do_not_produce_fail_or_hard_pass():
     assert result.check("knowledge").status == "warn"
     assert result.verdict == "inconclusive"
     assert any("logprobs пропущена" in warning for warning in result.warnings)
-
-
-def test_reports_retention_preserves_current_and_unpaired_files(tmp_path):
-    state = service.ServiceState(service.ServiceConfig(reports_dir=str(tmp_path), max_reports_per_target=1))
-    paths = []
-    for i in range(3):
-        stem = f"audit-example-20261222T00000{i}Z-123abc"
-        paths.append(tmp_path / f"{stem}.report.json")
-        paths[-1].write_text("{}")
-        if i < 2:
-            (tmp_path / f"{stem}.fingerprint.json").write_text("{}")
-    state._prune_reports(tmp_path, paths[1])
-    assert not paths[0].exists()
-    assert paths[1].exists() and paths[2].exists()
-    assert len(list(tmp_path.glob("*.fingerprint.json"))) == 1
-
-
-def test_tokenizer_timeout_is_cached(monkeypatch):
-    release = threading.Event()
-    seen = []
-
-    def load(_model, *, local_files_only):
-        seen.append(local_files_only)
-        release.wait(1)
-
-    monkeypatch.setattr(service, "hf_token_counter", load)
-    state = service.ServiceState(service.ServiceConfig(proxy={"hf_tokenizer": "local", "hf_local_files_only": True,
-                                                               "hf_load_timeout_s": 0.02}))
-
-    async def run():
-        try:
-            assert await state.token_counter() is None
-            assert await state.token_counter() is None
-            assert seen == [True]
-        finally:
-            release.set()
-
-    asyncio.run(run())
 
 
 def test_stability_cli_reuses_one_subset(tmp_path, capsys, monkeypatch):

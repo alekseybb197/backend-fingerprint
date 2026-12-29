@@ -218,6 +218,8 @@ def check_behavior(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResul
     ids = [i for i in _common(c, r, "beh") if c.behavior.get(i) and r.behavior.get(i)]
     if not ids:
         return CheckResult(name="behavior", status="skip", detail="нет общих поведенческих проб")
+    if insufficient := _not_enough("behavior", len(ids), _coverage(c, "beh", len(ids)), th, 1):
+        return insufficient
     sims = {i: _behavior_similarity(c.behavior[i], r.behavior[i]) for i in ids}
     med = float(np.median(list(sims.values())))
     samples = {i: {"candidate": c.behavior[i][0][:160], "reference": r.behavior[i][0][:160]}
@@ -352,6 +354,10 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
         warnings.append(f"разные наборы проб: {c.suite_name} vs {r.suite_name}")
     if c.context_sha256 and r.context_sha256 and c.context_sha256 != r.context_sha256:
         warnings.append("разный request context: extra_body и связанные параметры не совпадают")
+    shares = [fp.collection.get("reasoning_share") for fp in (c, r)]
+    if None not in shares and (shares[0] >= 0.5) != (shares[1] >= 0.5):
+        warnings.append(f"разный режим рассуждений (доля ответов с рассуждением {shares[0]:.0%} и {shares[1]:.0%}): "
+                        "расхождение logprobs и семплов может объясняться им, а не подменой")
     if c.schema_version == 1 or r.schema_version == 1:
         warnings.append("снимок schema_version=1 не содержит полного контекста и плана сбора")
 
