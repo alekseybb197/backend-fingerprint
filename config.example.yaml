@@ -34,6 +34,7 @@ targets:
     probe_fraction: 0.5   # случайное подмножество проб в каждом аудите
     concurrency: 4
     timeout_s: 120
+    # thinking: off       # off | as-is; по умолчанию — режим, в котором снят эталон
     extra_body: {}        # напр. {"chat_template_kwargs": {"enable_thinking": false}}
 
   # Цель через конфиг бэкендов (adapter.yaml/adapter.env из root): вместо base_url/api_key_env

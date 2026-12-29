@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -10,9 +11,10 @@ import secrets
 from collections import Counter
 from typing import Any
 
-from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, reasoning_text, sanitize_url
+from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite
+from backend_fingerprint.thinking import ThinkingMode, choice_thinks, disable_thinking, user_controls_thinking
 
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
@@ -20,13 +22,19 @@ MAX_ERRORS_KEPT = 200
 UNSUPPORTED_STATUSES = {400, 404, 422, 501}
 
 
-def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any]) -> tuple[dict[str, str], str]:
+def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any],
+                         thinking_off: bool = False) -> tuple[dict[str, str], str]:
     """Связывает пробы с дополнительными параметрами запроса, не сохраняя их значения.
 
     Пустой extra_body оставляет старые хеши неизменными для совместимости со
     снимками schema_version=1. Непустой контекст обязан совпасть, иначе пробы
     не участвуют в сравнении.
+
+    thinking_off входит в контекст как режим, а не как параметр запроса: эталон с vLLM
+    и кандидат у провайдера с другим способом отключения остаются сопоставимыми.
     """
+    if thinking_off:
+        extra_body = {"extra_body": extra_body, "thinking": "off"}
     canonical = json.dumps(extra_body, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     context_hash = hashlib.sha256(canonical.encode()).hexdigest()
     if not extra_body:
@@ -73,10 +81,19 @@ async def collect(
     trusted: bool = False,
     concurrency: int = 4,
     rng: random.Random | None = None,
+    thinking: ThinkingMode = "as-is",
 ) -> Fingerprint:
     rng = rng or random.Random(secrets.randbits(64))
+    # Копия: подобранный параметр не должен остаться в клиенте и сойти за пользовательский
+    # при следующем сборе (stability снимает несколько отпечатков одним клиентом).
+    client = copy.copy(client)
+    user_extra = client.extra_body
+    if user_controls_thinking(user_extra):
+        thinking = "as-is"  # режим задан явно и уже входит в контекст через extra_body
+    thinking_via = await disable_thinking(client) if thinking == "off" else None
     sem = asyncio.Semaphore(max(1, concurrency))
-    probe_hashes, context_hash = bind_request_context(suite.probe_hashes(), client.extra_body)
+    probe_hashes, context_hash = bind_request_context(
+        suite.probe_hashes(), user_extra, thinking_off=thinking == "off")
     fp = Fingerprint(
         id=new_fingerprint_id(label),
         label=label,
@@ -87,7 +104,8 @@ async def collect(
         suite_sha256=suite.sha256(),
         probe_hashes=probe_hashes,
         context_sha256=context_hash,
-        collection={"concurrency": max(1, concurrency)},
+        collection={"concurrency": max(1, concurrency), "thinking": thinking,
+                    **({"thinking_via": thinking_via} if thinking_via else {})},
     )
     raw_tok: dict[str, int] = {}
     # Пустой ответ бывает двух видов. finish_reason=stop без рассуждения — модель сама
@@ -105,7 +123,7 @@ async def collect(
         for ch in choices:
             totals[key] += 1
             text = choice_text(ch)
-            thought = bool(reasoning_text(ch.get("message") or {}))
+            thought = choice_thinks(ch)
             reasoning_seen += thought
             if text.strip() or (ch.get("finish_reason") == "stop" and not thought):
                 kept.append(text)
@@ -282,6 +300,9 @@ async def collect(
     if totals:
         fp.collection["reasoning_share"] = round(reasoning_seen / sum(totals.values()), 4)
 
+    if thinking == "off" and reasoning_seen:
+        err(f"рассуждения отключены, но встретились в {reasoning_seen} из {sum(totals.values())} ответов")
+
     for key, reasons in sorted(blanks.items()):
         lost = sum(reasons.values())
         why = "; ".join(f"{r} ×{n}" for r, n in reasons.most_common())
@@ -292,7 +313,7 @@ async def collect(
             fp.notices.append(msg)
     if any(sum(r.values()) == totals[k] for k, r in blanks.items()):
         fp.notices.append("ответы без текста: вероятно, модель рассуждает и не укладывается в max_tokens — "
-                          "отключите рассуждения через --extra-body или увеличьте max_tokens в наборе проб")
+                          "отключите рассуждения (--thinking off или --extra-body) или увеличьте max_tokens в наборе проб")
 
     if fp.tokenizer_baseline is not None:
         fp.tokenizer_deltas = {k: v - fp.tokenizer_baseline for k, v in sorted(raw_tok.items())}

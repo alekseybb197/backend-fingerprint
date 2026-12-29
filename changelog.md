@@ -16,6 +16,12 @@
 - `compare` предупреждает о разном режиме рассуждений по `reasoning_share`; `behavior` учитывает
   покрытие плана; `stability` считает полноту по `min_probe_coverage`.
 - Тесты `tests/test_blank_outputs.py`.
+- Рассуждения отключаются по умолчанию (`--thinking off`, в `models.yaml` и конфиге сервиса
+  `thinking: off`): новый модуль `thinking.py` подбирает рабочий способ (`chat_template_kwargs`,
+  `enable_thinking`, `thinking.type`, `reasoning_effort`) и проверяет результат пробным запросом;
+  режим входит в контекст сравнения, заданный в `extra_body` пользователем параметр сильнее.
+  Сервис наследует режим сбора эталона; `--thinking as-is` отключает автоподбор.
+- Тесты `tests/test_thinking.py`.
 
 ## 0.5.0 — 2026-12-28
 

@@ -4,6 +4,7 @@ defaults:
   suite: default
   probe_fraction: 1.0     # для эталонов — всегда полный набор
   concurrency: 4
+  thinking: "off"         # отключить рассуждения и проверить это; as-is — ничего не менять
 
 endpoints:
   local-vllm:
@@ -26,7 +27,6 @@ models:
     endpoint: local-vllm
     model: Qwen/Qwen3-32B
     trusted: true
-    extra_body: {chat_template_kwargs: {enable_thinking: false}}
 
   # Модели провайдера. reference — за какую модель её выдают; без него ищется ближайший эталон.
   - label: provider-x/qwen-coder
@@ -37,7 +37,6 @@ models:
     endpoint: provider-x
     model: qwen3-32b
     reference: qwen3-32b@bf16-nothink
-    extra_body: {chat_template_kwargs: {enable_thinking: false}}   # должен совпадать с эталоном
   - label: provider-x/cheap-unknown
     endpoint: provider-x
     model: fast-coder           # что это на самом деле? scan покажет ближайший эталон

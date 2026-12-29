@@ -126,7 +126,8 @@ def create_fake_app(seed: int = 0) -> FastAPI:
             toks, first_lp = generate(m, prompt, temp, max_t, top_k)
             ct += len(toks)
             ch = {"index": i, "message": {"role": "assistant", "content": prefix + "".join(toks)},
-                  "finish_reason": "length"}
+                  # 512 токенов запрашивает только проверка рассуждений: обычная модель завершает ответ сама
+                  "finish_reason": "stop" if max_t >= 512 else "length"}
             if top_k:
                 ch["logprobs"] = {"content": [first_lp]}
             choices.append(ch)

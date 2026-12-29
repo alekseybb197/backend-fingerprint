@@ -27,6 +27,7 @@ from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Report, Thresholds, compare, fingerprint_distance, identify
 from backend_fingerprint.fingerprint import Fingerprint, Library
 from backend_fingerprint.probes import load_suite
+from backend_fingerprint.thinking import ThinkingMode
 
 log = logging.getLogger(__name__)
 LABEL_RE = re.compile(r"^[^\x00-\x1f]{1,120}$")
@@ -49,6 +50,7 @@ class ModelSpec(BaseModel):
     # Не задан — сравнение с ближайшим доверенным эталоном.
     reference: str | None = None
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    thinking: ThinkingMode | None = None  # не задан — берётся из defaults
     suite: str | None = None
     probe_fraction: float | None = Field(None, gt=0.0, le=1.0)
     concurrency: int | None = Field(None, ge=1, le=64)
@@ -63,6 +65,7 @@ class ModelSpec(BaseModel):
 
 class ScanDefaults(BaseModel):
     suite: str = "default"
+    thinking: ThinkingMode = "off"
     probe_fraction: float = Field(1.0, gt=0.0, le=1.0)
     concurrency: int = Field(4, ge=1, le=64)
 
@@ -126,7 +129,8 @@ async def _collect_one(cfg: ScanConfig, spec: ModelSpec, *, http_factory: HttpFa
     async with ChatClient(ep.base_url, spec.model, api_key, http=http, own_http=True,
                           timeout_s=ep.timeout_s, extra_body=spec.extra_body) as client:
         return await collect(client, suite, label=spec.label, trusted=spec.trusted,
-                             concurrency=spec.concurrency or cfg.defaults.concurrency, rng=rng)
+                             concurrency=spec.concurrency or cfg.defaults.concurrency, rng=rng,
+                             thinking=spec.thinking or cfg.defaults.thinking)
 
 
 async def scan(

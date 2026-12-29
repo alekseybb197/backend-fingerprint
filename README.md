@@ -88,8 +88,9 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 
 Для закрытых моделей эталон — только официальный API вендора (`--api-key-env ANTHROPIC_KEY` и т.п.).
 
-Для «думающих» моделей зафиксируйте режим рассуждений одинаково на обеих сторонах, например
-`--extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'`.
+Для «думающих» моделей рассуждения по умолчанию отключаются (`--thinking off`): способ подбирается
+и проверяется пробным запросом. Чтобы не трогать режим — `--thinking as-is` или свой параметр в
+`--extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'` (он сильнее).
 
 ### 2. Разовая проверка провайдера
 

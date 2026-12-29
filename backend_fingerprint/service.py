@@ -30,6 +30,7 @@ from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Report, Thresholds, compare
 from backend_fingerprint.fingerprint import Library
 from backend_fingerprint.probes import DEFAULT_SUITE_PATH, Suite, load_suite
+from backend_fingerprint.thinking import ThinkingMode
 
 log = logging.getLogger("backend_fingerprint.service")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
@@ -65,6 +66,7 @@ class TargetConfig(BaseModel):
     concurrency: int = Field(4, ge=1, le=64)
     timeout_s: float = 120.0
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    thinking: ThinkingMode | None = None  # не задан — тот же режим, в котором снят эталон
 
     @field_validator("name")
     @classmethod
@@ -314,7 +316,8 @@ class ServiceState:
             t0 = loop.time()
             async with ChatClient(base_url, model, api_key, http=http, own_http=True,
                                   timeout_s=t.timeout_s, extra_body=t.extra_body) as client:
-                fp = await collect(client, suite, label=f"audit-{name}", concurrency=t.concurrency, rng=rng)
+                fp = await collect(client, suite, label=f"audit-{name}", concurrency=t.concurrency, rng=rng,
+                                   thinking=t.thinking or ref.collection.get("thinking", "as-is"))
             rep = compare(fp, ref, self.cfg.thresholds, rng=np.random.default_rng(secrets.randbits(64)))
             self.metrics.duration.labels(name).observe(loop.time() - t0)
             out = self.reports_dir / name
