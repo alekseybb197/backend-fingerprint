@@ -30,6 +30,13 @@ class PromptProbe(BaseModel):
     prompt: str
 
 
+class TemplateProbe(BaseModel):
+    """Структурная проба: по числу токенов видно, как шаблон чата оборачивает сообщения."""
+    id: str = Field(pattern=ID_PATTERN)
+    messages: list[dict[str, Any]] = Field(min_length=1)
+    tools: list[dict[str, Any]] | None = None
+
+
 def _unique(probes: list[Any]) -> list[Any]:
     ids = [p.id for p in probes]
     dup = {i for i in ids if ids.count(i) > 1}
@@ -41,6 +48,15 @@ def _unique(probes: list[Any]) -> list[Any]:
 class TokenizerSection(BaseModel):
     baseline: str = "a"
     probes: list[TokProbe]
+
+    @field_validator("probes")
+    @classmethod
+    def _check_unique(cls, v: list[Any]) -> list[Any]:
+        return _unique(v)
+
+
+class TemplateSection(BaseModel):
+    probes: list[TemplateProbe]
 
     @field_validator("probes")
     @classmethod
@@ -117,6 +133,7 @@ class Suite(BaseModel):
     # Подставьте системный промпт своего агента, чтобы пробы были неотличимы от боевого трафика.
     system_prompt: str | None = None
     tokenizer: TokenizerSection | None = None
+    template: TemplateSection | None = None
     logprobs: LogprobSection | None = None
     sampling: SamplingSection | None = None
     behavior: BehaviorSection | None = None
@@ -127,7 +144,7 @@ class Suite(BaseModel):
 
     @model_validator(mode="after")
     def _non_empty(self) -> "Suite":
-        if not any((self.tokenizer, self.logprobs, self.sampling, self.behavior, self.latency, self.knowledge, self.error_signatures, self.capabilities)):
+        if not any((self.tokenizer, self.template, self.logprobs, self.sampling, self.behavior, self.latency, self.knowledge, self.error_signatures, self.capabilities)):
             raise ValueError("suite не содержит ни одной секции")
         return self
 
@@ -149,12 +166,17 @@ class Suite(BaseModel):
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     def probe_hashes(self) -> dict[str, str]:
-        """Ключ — '<kind>:<id>'. kind: base, tok, lp, smp, beh."""
+        """Ключ — '<kind>:<id>'. kind: base, tok, tpl, lp, smp, beh."""
         out: dict[str, str] = {}
         if self.tokenizer:
             out["base:baseline"] = self._hash("base", self.tokenizer.baseline, {})
             for p in self.tokenizer.probes:
                 out[f"tok:{p.id}"] = self._hash("tok", p.text, {})
+        if self.template:
+            for p in self.template.probes:
+                # Системный промпт набора в эти пробы не добавляется: они сами задают все сообщения.
+                payload = json.dumps(p.model_dump(include={"messages", "tools"}), sort_keys=True, ensure_ascii=False)
+                out[f"tpl:{p.id}"] = hashlib.sha256(f"tpl|{payload}".encode()).hexdigest()[:16]
         if self.logprobs:
             sec = {"top_k": self.logprobs.top_k}
             for p in self.logprobs.probes:

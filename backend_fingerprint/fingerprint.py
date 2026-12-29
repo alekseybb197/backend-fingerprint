@@ -51,6 +51,8 @@ class Fingerprint(BaseModel):
 
     tokenizer_baseline: int | None = None
     tokenizer_deltas: dict[str, int] = Field(default_factory=dict)
+    # Токены структурной пробы минус baseline или "error", если сервер отверг сообщения.
+    template: dict[str, int | str] = Field(default_factory=dict)
     logprobs: dict[str, list[dict[str, float]]] = Field(default_factory=dict)
     samples: dict[str, list[str]] = Field(default_factory=dict)
     behavior: dict[str, list[str]] = Field(default_factory=dict)
@@ -77,6 +79,14 @@ class Fingerprint(BaseModel):
                     del section[pid]
         return dropped
 
+    def drop_zero_usage(self) -> list[str]:
+        """Убирает пробы старых снимков, где провайдер сообщил prompt_tokens=0: это не число токенов."""
+        zero = [k for k, v in self.tokenizer_deltas.items() if v == -(self.tokenizer_baseline or 0)]
+        for pid in zero:
+            del self.tokenizer_deltas[pid]
+            self.probe_hashes.pop(f"tok:{pid}", None)
+        return zero
+
     def save(self, path: str | Path) -> Path:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -94,6 +104,9 @@ class Fingerprint(BaseModel):
             )
         if dropped := fp.drop_blank_texts():
             fp.notices.append(f"при загрузке отброшено пустых ответов: {dropped}")
+        if zero := fp.drop_zero_usage():
+            fp.collection.setdefault("usage_zero", zero)
+            fp.notices.append(f"при загрузке отброшены пробы с prompt_tokens=0: {', '.join(zero)}")
         return fp
 
 

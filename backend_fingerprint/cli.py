@@ -12,7 +12,7 @@ import secrets
 import sys
 from pathlib import Path
 
-from backend_fingerprint import __version__, stats
+from backend_fingerprint import __version__, stats, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -121,6 +121,7 @@ async def _collect(a: argparse.Namespace) -> int:
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
     print(f"  семейство токенизатора: {family_name(fp) or 'не определено'}")
+    print(f"  шаблон чата: {template.describe(fp) or 'не определён'}")
     for n in fp.notices:
         print(f"  · {n}", file=sys.stderr)
     for e in fp.errors[:5]:
@@ -290,6 +291,25 @@ def _family(a: argparse.Namespace) -> int:
     return 0
 
 
+def _template(a: argparse.Namespace) -> int:
+    fp = _load_fp(a.ref, a.library)
+    rows = template.rank_templates(fp)
+    result = {"id": fp.id, "label": fp.label, "template": template.describe(fp),
+              "name_mismatch": template.name_mismatch(fp), "features": template.features(fp), "ranking": rows[:a.top]}
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(f"{fp.label} ({fp.id})")
+    print(f"шаблон чата: {result['template'] or 'в таблице не найден'}")
+    if result["name_mismatch"]:
+        print(f"⚠️  {result['name_mismatch']}")
+    print("признаки: " + (", ".join(f"{k}={v}" for k, v in result["features"].items()) or "пробы не из набора default"))
+    for r in result["ranking"]:
+        mode = f" ({template.MODES[r['mode']]})" if r["mode"] else ""
+        print(f"  {r['matched']:>2}/{r['total']}  {r['template']}{mode}")
+    return 0
+
+
 def _suites(_: argparse.Namespace) -> int:
     for name in builtin_suites():
         print(name)
@@ -440,6 +460,12 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("--json", action="store_true")
     lib_arg(k)
 
+    tp = sub.add_parser("template", help="определить шаблон чата по числу токенов (эталон не нужен)")
+    tp.add_argument("ref", help="файл, id или label")
+    tp.add_argument("--top", type=int, default=3)
+    tp.add_argument("--json", action="store_true")
+    lib_arg(tp)
+
     i = sub.add_parser("identify", help="найти ближайшие отпечатки в библиотеке (= library match)")
     i.add_argument("candidate")
     i.add_argument("--top", type=int, default=5)
@@ -518,6 +544,8 @@ def main(argv: list[str] | None = None) -> int:
             return _fingerprint_show(a)
         if a.cmd == "family":
             return _family(a)
+        if a.cmd == "template":
+            return _template(a)
         if a.cmd == "compare":
             return _compare_cmd(a.candidate, a.reference, a)
         if a.cmd == "identify":

@@ -9,7 +9,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
-from backend_fingerprint import integrity, stats
+from backend_fingerprint import integrity, stats, template
 from backend_fingerprint.family import SERVER_DEPENDENT, family_name, same_family
 from backend_fingerprint.fingerprint import Fingerprint, Library, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS
@@ -279,7 +279,7 @@ def check_latency(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult
 def check_collection(c: Fingerprint, th: Thresholds) -> CheckResult:
     """Отделяет реальное сходство от сходства на случайно уцелевших запросах."""
     actual = {"tok": len(c.tokenizer_deltas), "lp": len(c.logprobs),
-              "smp": len(c.samples), "beh": len(c.behavior)}
+              "smp": len(c.samples), "beh": len(c.behavior), "tpl": len(c.template)}
     planned = {k: v for k, v in c.planned_probes.items() if v > 0}
     if not planned:
         return CheckResult(name="collection", status="skip",
@@ -390,6 +390,25 @@ def check_family(c: Fingerprint, r: Fingerprint) -> CheckResult:
                        status="pass" if status == "same" else "warn" if status == "different" else "skip")
 
 
+def check_template(c: Fingerprint, r: Fingerprint) -> CheckResult:
+    """Шаблон чата. Справочная проверка: говорит о разметке запроса, а не о весах."""
+    ids = [i for i in _common(c, r, "tpl") if i in c.template and i in r.template]
+    mismatches = [{"probe": i, "candidate": c.template[i], "reference": r.template[i]}
+                  for i in ids if c.template[i] != r.template[i]]
+    metrics = {"probes": len(ids), "candidate_template": template.describe(c),
+               "reference_template": template.describe(r), "mismatches": mismatches}
+    problems = []
+    if mismatches:
+        problems.append(f"шаблоны чата различаются: {len(mismatches)} из {len(ids)} проб")
+    if text := template.name_mismatch(c):
+        problems.append(text)
+    if problems:
+        return CheckResult(name="template", status="warn", metrics=metrics, detail="; ".join(problems))
+    if not ids:
+        return CheckResult(name="template", status="skip", metrics=metrics, detail="нет общих структурных проб")
+    return CheckResult(name="template", status="pass", metrics=metrics, detail=f"шаблон чата общий: {len(ids)} проб")
+
+
 def _relation(checks: dict[str, CheckResult]) -> Relation:
     family, lp, mmd = (checks[k].status for k in ("family", "logprobs", "mmd"))
     if family == "warn":
@@ -412,6 +431,7 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
         check_integrity(c, r),
         check_tokenizer(c, r, th),
         check_family(c, r),
+        check_template(c, r),
         check_logprobs(c, r, th),
         check_mmd(c, r, th, rng),
         check_behavior(c, r, th),
