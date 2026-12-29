@@ -100,6 +100,8 @@ def _endpoint_args(a: argparse.Namespace):
         raise CLIError(f"--extra-body: невалидный JSON: {e}") from None
     if extra is not None and not isinstance(extra, dict):
         raise CLIError("--extra-body должен быть JSON-объектом")
+    if getattr(a, "no_agent", False):
+        suite.agent = None
     base_url, model, api_key, warnings = _resolve_endpoint(a)
     for w in warnings:
         print(f"предупреждение: {w}", file=sys.stderr)
@@ -228,7 +230,7 @@ async def _stability(a: argparse.Namespace) -> int:
     if not 2 <= a.runs <= 50 or not 0 <= a.threshold <= 1:
         raise CLIError("--runs: от 2 до 50; --threshold: от 0 до 1")
     suite, base_url, model, api_key, extra = _endpoint_args(a)
-    suite.latency = None
+    suite.latency = suite.agent = None
     if not any((suite.tokenizer, suite.logprobs, suite.sampling)):
         raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
     async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
@@ -426,6 +428,7 @@ def build_parser() -> argparse.ArgumentParser:
     endpoint_args(c, 1.0)
     c.add_argument("--label", required=True, help="метка модели")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
+    c.add_argument("--no-agent", action="store_true", help="не проверять работу с инструментами")
     c.add_argument("--no-recheck", action="store_true",
                    help="не переснимать с concurrency=1, если ответы испорчены (порча всё равно отмечается)")
     c.add_argument("--out", help="файл или каталог (по умолчанию <корень настроек>/fingerprints/<id>.json)")

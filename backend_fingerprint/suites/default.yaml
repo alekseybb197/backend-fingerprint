@@ -180,3 +180,10 @@ latency:
   runs: 5
   prompt: "Explain in about 150 words how TCP congestion control works."
   max_tokens: 200
+
+# 6. Работа с инструментами (ADR-0010): шесть сценариев с вызовом функций и два в текстовом ReAct.
+#    Сами сценарии заданы в agent.py; в сравнении моделей не участвуют.
+agent:
+  repeats: 3
+  max_steps: 6
+  max_tokens: 512

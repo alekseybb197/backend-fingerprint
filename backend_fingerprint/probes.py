@@ -127,6 +127,13 @@ class LatencySection(BaseModel):
     max_tokens: int = Field(200, ge=8, le=4096)
 
 
+class AgentSection(BaseModel):
+    """Сценарии с инструментами; сами сценарии заданы в agent.py."""
+    repeats: int = Field(3, ge=1, le=10)
+    max_steps: int = Field(6, ge=2, le=20)
+    max_tokens: int = Field(512, ge=64, le=4096)
+
+
 class Suite(BaseModel):
     name: str
     version: int = 1
@@ -141,10 +148,11 @@ class Suite(BaseModel):
     knowledge: DiagnosticSection | None = None
     error_signatures: DiagnosticSection | None = None
     capabilities: DiagnosticSection | None = None
+    agent: AgentSection | None = None
 
     @model_validator(mode="after")
     def _non_empty(self) -> "Suite":
-        if not any((self.tokenizer, self.template, self.logprobs, self.sampling, self.behavior, self.latency, self.knowledge, self.error_signatures, self.capabilities)):
+        if not any((self.tokenizer, self.template, self.logprobs, self.sampling, self.behavior, self.latency, self.knowledge, self.error_signatures, self.capabilities, self.agent)):
             raise ValueError("suite не содержит ни одной секции")
         return self
 

@@ -12,7 +12,7 @@ import secrets
 from collections import Counter
 from typing import Any
 
-from backend_fingerprint import integrity, template
+from backend_fingerprint import agent, integrity, template
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
@@ -438,6 +438,10 @@ async def collect(
         fp.notices.append(f"провайдер сообщил prompt_tokens=0, пробы отброшены: {', '.join(sorted(usage_zero))}")
     if mismatch := template.name_mismatch(fp):
         fp.notices.insert(0, mismatch)
+
+    if suite.agent:
+        fp.agent = await agent.evaluate(call, repeats=suite.agent.repeats, max_steps=suite.agent.max_steps,
+                                        max_tokens=suite.agent.max_tokens + headroom, on_error=err)
 
     # --- латентность: последовательно, чтобы не мерить собственную конкуренцию запросов
     if suite.latency:

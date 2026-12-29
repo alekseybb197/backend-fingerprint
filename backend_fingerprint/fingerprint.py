@@ -57,6 +57,8 @@ class Fingerprint(BaseModel):
     samples: dict[str, list[str]] = Field(default_factory=dict)
     behavior: dict[str, list[str]] = Field(default_factory=dict)
     diagnostics: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
+    # Режим (native, react_text) → сценарий → прогоны. В сравнении моделей не участвует.
+    agent: dict[str, dict[str, list[dict[str, Any]]]] = Field(default_factory=dict)
     latency: LatencyStats = Field(default_factory=LatencyStats)
     errors: list[str] = Field(default_factory=list)
     # Служебные заметки сбора (например, «провайдер не поддерживает logprobs»).
