@@ -65,6 +65,8 @@ class TargetConfig(BaseModel):
     probe_fraction: float = Field(0.5, gt=0.0, le=1.0)
     concurrency: int = Field(4, ge=1, le=64)
     timeout_s: float = 120.0
+    rpm: float | None = Field(None, gt=0)  # запросов в минуту
+    rate_limit_wait_s: float = Field(300.0, gt=0)
     extra_body: dict[str, Any] = Field(default_factory=dict)
     thinking: ThinkingMode | None = None  # не задан — тот же режим, в котором снят эталон
 
@@ -315,7 +317,8 @@ class ServiceState:
             loop = asyncio.get_running_loop()
             t0 = loop.time()
             async with ChatClient(base_url, model, api_key, http=http, own_http=True,
-                                  timeout_s=t.timeout_s, extra_body=t.extra_body) as client:
+                                  timeout_s=t.timeout_s, extra_body=t.extra_body,
+                                  rpm=t.rpm, rate_limit_wait_s=t.rate_limit_wait_s) as client:
                 fp = await collect(client, suite, label=f"audit-{name}", concurrency=t.concurrency, rng=rng,
                                    thinking=t.thinking or ref.collection.get("thinking", "as-is"))
             rep = compare(fp, ref, self.cfg.thresholds, rng=np.random.default_rng(secrets.randbits(64)))

@@ -341,6 +341,11 @@ async def collect(
             fp.latency.ttft_ms.append(round(sr.ttft_s * 1000, 2))
             fp.latency.total_ms.append(round(sr.total_s * 1000, 2))
 
+    if client.gate.hits:
+        fp.collection["rate_limited"] = client.gate.hits
+        fp.notices.append(f"endpoint ограничивал частоту запросов: 429 получен {client.gate.hits} раз, "
+                          "запросы повторены; уменьшите --rpm или --concurrency")
+
     # Оставляем в probe_hashes только пробы, по которым реально есть данные,
     # плюс служебные ключи — чтобы сравнение не принимало «пустые» пробы за общие.
     have = (

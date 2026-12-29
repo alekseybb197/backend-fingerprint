@@ -39,6 +39,8 @@ class EndpointSpec(BaseModel):
     base_url: str
     api_key_env: str | None = None  # имя переменной окружения; сам ключ в файле не хранится
     timeout_s: float = Field(120.0, gt=0)
+    rpm: float | None = Field(None, gt=0)  # запросов в минуту на одну модель
+    rate_limit_wait_s: float = Field(300.0, gt=0)
 
 
 class ModelSpec(BaseModel):
@@ -127,7 +129,8 @@ async def _collect_one(cfg: ScanConfig, spec: ModelSpec, *, http_factory: HttpFa
     suite = suite.subset(spec.probe_fraction or cfg.defaults.probe_fraction, rng)
     http = http_factory() if http_factory else None
     async with ChatClient(ep.base_url, spec.model, api_key, http=http, own_http=True,
-                          timeout_s=ep.timeout_s, extra_body=spec.extra_body) as client:
+                          timeout_s=ep.timeout_s, extra_body=spec.extra_body,
+                          rpm=ep.rpm, rate_limit_wait_s=ep.rate_limit_wait_s) as client:
         return await collect(client, suite, label=spec.label, trusted=spec.trusted,
                              concurrency=spec.concurrency or cfg.defaults.concurrency, rng=rng,
                              thinking=spec.thinking or cfg.defaults.thinking)

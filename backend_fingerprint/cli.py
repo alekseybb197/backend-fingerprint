@@ -107,7 +107,8 @@ def _endpoint_args(a: argparse.Namespace):
 
 async def _collect(a: argparse.Namespace) -> int:
     suite, base_url, model, api_key, extra = _endpoint_args(a)
-    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
+    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
+                          rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
         fp = await collect(client, suite, label=a.label, trusted=a.trusted, concurrency=a.concurrency,
                            thinking=a.thinking)
     out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
@@ -227,7 +228,8 @@ async def _stability(a: argparse.Namespace) -> int:
     suite.latency = None
     if not any((suite.tokenizer, suite.logprobs, suite.sampling)):
         raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
-    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra) as client:
+    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
+                          rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
         fps = [await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency,
                            thinking=a.thinking)
                for i in range(a.runs)]
@@ -349,6 +351,13 @@ def _serve(a: argparse.Namespace) -> int:
 
 # --- парсер -----------------------------------------------------------------
 
+def _positive(raw: str) -> float:
+    value = float(raw)
+    if not 0 < value < float("inf"):
+        raise argparse.ArgumentTypeError("нужно число больше нуля")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="backend-fingerprint", description="Отпечатки LLM и обнаружение подмены модели")
     p.add_argument("-V", "--version", action="version", version=f"backend-fingerprint {__version__}")
@@ -374,6 +383,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--concurrency", type=int, default=4)
         sp.add_argument("--probe-fraction", type=float, default=fraction)
         sp.add_argument("--timeout", type=float, default=120.0)
+        sp.add_argument("--rpm", type=_positive, help="не больше N запросов в минуту (без ключа темп подбирается по 429)")
+        sp.add_argument("--rate-limit-wait", type=_positive, default=300.0,
+                        help="сколько секунд один запрос может ждать снятия 429 (по умолчанию 300)")
         sp.add_argument("--extra-body", help="JSON-объект дополнительных параметров запроса")
         sp.add_argument("--thinking", choices=["off", "as-is"], default="off",
                         help="off (по умолчанию) — отключить рассуждения и проверить, что они отключены; "

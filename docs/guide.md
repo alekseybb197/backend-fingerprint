@@ -137,7 +137,9 @@ export PROVIDER_KEY=...
 `--probe-fraction 0.5` — случайное подмножество проб (не менее трёх на секцию), которое
 меняется от аудита к аудиту и затрудняет адаптивную подмену. Если endpoint не возвращает
 logprobs, это не считается ошибкой: в отпечаток пишется `notices`, а проверка `logprobs`
-будет пропущена — остаются tokenizer и MMD.
+будет пропущена — остаются tokenizer и MMD. При 429 сбор ждёт и снижает темп сам (в
+`collection.rate_limited` попадает число отказов); `--rpm N` задаёт предел запросов в минуту,
+`--rate-limit-wait` — сколько секунд один запрос может ждать снятия 429 (по умолчанию 300).
 
 ### 4.2. Сравнение с эталоном
 
@@ -285,7 +287,7 @@ export BACKEND_FINGERPRINT_ADMIN_TOKEN=$(openssl rand -hex 24) PROVIDER_X_KEY=..
 
 - `targets`: цель задаётся `base_url` + `api_key_env` **или** `backend: <name>` (+ `root:` в конфиге
   или `serve --root`), а также `model`, `reference`, `suite`, `interval`, `jitter`,
-  `probe_fraction`, `concurrency`, `timeout_s`, `extra_body`.
+  `probe_fraction`, `concurrency`, `timeout_s`, `extra_body`, `thinking`, `rpm`, `rate_limit_wait_s`.
 - `library_dir`: каталог эталонов; по умолчанию `<root>/fingerprints`.
 - `thresholds`: пороги сравнения.
 - `admin_token_env`: без переменной admin API выключен.
@@ -316,6 +318,8 @@ API: `GET /healthz`, `GET /metrics`, `GET /api/targets`, `GET /api/library`,
 - **Предупреждение о разном `suite`/`context_sha256`** — эталон и кандидат сняты с разными
   наборами проб или `extra_body`; сравнение может быть некорректным.
 - **Предупреждение параллельного `scan`** — латентность измеряется при конкуренции.
+- **429 / заметка `rate_limited`** — endpoint ограничивает частоту; уменьшите `--rpm` или
+  `--concurrency` либо увеличьте `--rate-limit-wait`, если ожидание упирается в предел.
 
 ## 11. Безопасность
 
