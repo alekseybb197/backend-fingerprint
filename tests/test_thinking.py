@@ -23,6 +23,8 @@ def server(switch: str | None, *, reject: bool = False, parser: bool = True, thi
 
     def is_off(b: dict) -> bool:
         return {"chat_template_kwargs": (b.get("chat_template_kwargs") or {}).get("enable_thinking") is False,
+                "chat_template_kwargs.reasoning": (b.get("chat_template_kwargs") or {}).get("reasoning") is False,
+                "reasoning.enabled": (b.get("reasoning") or {}).get("enabled") is False,
                 "enable_thinking": b.get("enable_thinking") is False,
                 "thinking.type": (b.get("thinking") or {}).get("type") == "disabled",
                 "reasoning_effort": b.get("reasoning_effort") == "none"}.get(switch, False)
@@ -32,7 +34,7 @@ def server(switch: str | None, *, reject: bool = False, parser: bool = True, thi
         seen.append(b)
         if down:
             return httpx.Response(401, text="no key")
-        extra = {"chat_template_kwargs", "enable_thinking", "thinking", "reasoning_effort"} & b.keys()
+        extra = {"chat_template_kwargs", "enable_thinking", "thinking", "reasoning_effort", "reasoning"} & b.keys()
         if reject and extra - {(switch or "").split(".")[0]}:
             return httpx.Response(400, text="unknown parameter")
         thinking = thinks and not is_off(b)
@@ -60,7 +62,8 @@ def run(suite, handler, *, mode="off", extra=None):
 
 @pytest.mark.parametrize("reject", [False, True])
 @pytest.mark.parametrize("parser", [False, True])
-@pytest.mark.parametrize("switch", ["chat_template_kwargs", "enable_thinking", "thinking.type", "reasoning_effort"])
+@pytest.mark.parametrize("switch", ["chat_template_kwargs", "enable_thinking", "thinking.type", "reasoning_effort",
+                                    "chat_template_kwargs.reasoning", "reasoning.enabled"])
 def test_finds_working_switch(suite, switch, parser, reject):
     fp = run(suite, server(switch, reject=reject, parser=parser)[0])
     assert fp.collection["thinking_via"] == switch
@@ -93,7 +96,7 @@ def test_fails_fast_when_thinking_cannot_be_disabled(suite):
     handler, seen = server(None)
     with pytest.raises(ThinkingError, match="отключить не удалось"):
         run(suite, handler)
-    assert len(seen) == 5
+    assert len(seen) == 7
 
 
 def test_auth_error_is_not_mistaken_for_unsupported_switch(suite):
@@ -122,3 +125,10 @@ def test_client_is_not_mutated_between_runs(suite):
 
 def test_yaml_off_without_quotes_is_accepted():
     assert ScanDefaults.model_validate(yaml.safe_load("thinking: off")).thinking == "off"
+
+
+def test_explicit_gigachat_switch_wins(suite):
+    handler, seen = server(None, thinks=False)
+    fp = run(suite, handler, mode="auto", extra={"chat_template_kwargs": {"reasoning": True}})
+    assert fp.collection["thinking"] == "as-is" and "thinking_via" not in fp.collection
+    assert all(b["chat_template_kwargs"] == {"reasoning": True} for b in seen)

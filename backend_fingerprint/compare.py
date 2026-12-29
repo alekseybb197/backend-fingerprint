@@ -9,7 +9,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
-from backend_fingerprint import stats
+from backend_fingerprint import integrity, stats
 from backend_fingerprint.family import SERVER_DEPENDENT, family_name, same_family
 from backend_fingerprint.fingerprint import Fingerprint, Library, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS
@@ -350,6 +350,30 @@ def check_diagnostics(c: Fingerprint, r: Fingerprint, name: str, kind: str) -> C
                        metrics={"probes": len(ids), "different_probes": mismatches})
 
 
+def check_integrity(c: Fingerprint, r: Fingerprint) -> CheckResult:
+    """Порча ответов. Считается по семплам, поэтому работает и на снимках, снятых до появления проверки."""
+    if not c.samples:
+        return CheckResult(name="integrity", status="skip", detail="нет семплов")
+    mine, theirs = integrity.inspect(c.samples), integrity.inspect(r.samples)
+    parallel = (c.collection.get("integrity") or {}).get("parallel")
+    metrics = {k: mine[k] for k in ("flagged", "total", "reasons", "examples")}
+    metrics.update(reference_flagged=theirs["flagged"], reference_total=theirs["total"])
+    problems = []
+    if mine["damaged"] and (not theirs["damaged"] or integrity.more_damaged(mine, theirs)):
+        problems.append("у кандидата " + integrity.describe(mine))
+    elif theirs["damaged"] and not mine["damaged"]:
+        problems.append("у эталона " + integrity.describe(theirs))
+    # Порча, исчезнувшая при concurrency=1, — свойство провайдера: чистый повторный снимок её не отменяет.
+    if parallel and integrity.more_damaged(parallel, mine):
+        metrics["parallel_flagged"] = parallel["flagged"]
+        problems.append(f"до пересъёмки с concurrency=1 у кандидата {integrity.describe(parallel)}")
+    if problems:
+        return CheckResult(name="integrity", status="warn", metrics=metrics, detail="; ".join(problems))
+    detail = ("ответы испорчены в той же мере, что у эталона" if mine["damaged"]
+              else f"порчи ответов не видно: подозрительных {mine['flagged']} из {mine['total']}")
+    return CheckResult(name="integrity", status="pass", metrics=metrics, detail=detail)
+
+
 def check_family(c: Fingerprint, r: Fingerprint) -> CheckResult:
     """Семейство по токенизатору. Отвечает на другой вопрос, чем вердикт, и провалить его не может."""
     status, matched, total, mismatches = same_family(c, r)
@@ -384,6 +408,7 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
     rng = rng or np.random.default_rng()
     checks = [
         check_collection(c, th),
+        check_integrity(c, r),
         check_tokenizer(c, r, th),
         check_family(c, r),
         check_logprobs(c, r, th),
@@ -397,6 +422,10 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
     lp = next(x for x in checks if x.name == "logprobs")
     if lp.status == "skip":
         warnings.append(f"проверка logprobs пропущена: {lp.detail}")
+    by_name = {x.name: x for x in checks}
+    if by_name["mmd"].status == "fail" and by_name["integrity"].status == "warn":
+        warnings.append("распределения ответов различаются, но в семплах есть порча: "
+                        "провал mmd сам по себе не доказывает подмену")
     if not r.trusted:
         warnings.append("эталон не помечен как trusted")
     if c.errors:
@@ -521,11 +550,13 @@ def render_report(rep: Report) -> str:
     ]
     for ch in rep.checks:
         lines.append(f"{ICON[ch.status]} {ch.name:<10} {ch.detail}")
-        keys = [k for k in ch.metrics if k not in ("mismatches", "per_probe", "samples", "worst_probes")]
+        keys = [k for k in ch.metrics if k not in ("mismatches", "per_probe", "samples", "worst_probes", "examples")]
         if keys:
             lines.append("      " + ", ".join(f"{k}={ch.metrics[k]}" for k in keys))
         for m in ch.metrics.get("mismatches", [])[:5]:
             lines.append(f"      ≠ {m['probe']}: {m['candidate']} vs {m['reference']}")
+        for e in ch.metrics.get("examples", []):
+            lines.append(f"      ? {e['probe']}: {e['reason']}: {e['text']}")
     for w in rep.warnings:
         lines.append(f"⚠️  {w}")
     return "\n".join(lines)

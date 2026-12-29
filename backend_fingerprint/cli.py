@@ -111,7 +111,7 @@ async def _collect(a: argparse.Namespace) -> int:
     async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
                           rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
         fp = await collect(client, suite, label=a.label, trusted=a.trusted, concurrency=a.concurrency,
-                           thinking=a.thinking)
+                           thinking=a.thinking, recheck=not a.no_recheck)
     out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
     if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
         out = out / f"{fp.id}.json"
@@ -233,7 +233,7 @@ async def _stability(a: argparse.Namespace) -> int:
     async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
                           rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
         fps = [await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency,
-                           thinking=a.thinking)
+                           thinking=a.thinking, recheck=False)
                for i in range(a.runs)]
     result = summarize(fps, a.threshold)
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -406,6 +406,8 @@ def build_parser() -> argparse.ArgumentParser:
     endpoint_args(c, 1.0)
     c.add_argument("--label", required=True, help="метка модели")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
+    c.add_argument("--no-recheck", action="store_true",
+                   help="не переснимать с concurrency=1, если ответы испорчены (порча всё равно отмечается)")
     c.add_argument("--out", help="файл или каталог (по умолчанию <корень настроек>/fingerprints/<id>.json)")
 
     st = sub.add_parser("stability", help="измерить разброс серии снимков одного эндпоинта")

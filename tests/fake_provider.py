@@ -21,8 +21,8 @@ import numpy as np
 VOCAB = [" the", " a", " robot", " cat", " dog", " red", " blue", " green", " 42", " 7", " Paris", " and",
          " of", " to", " is", " was", " quick", " lazy", " fox", " code", " Go", " func", " return", " true",
          " false", " data", " model", " cloud", " server", " river", " moon", " star", " tree", " light",
-         " dark", " happy", " sad", " fast", " slow", " big", " small", " кот", " дом", " лес", " день",
-         " ночь", ".", ",", "!", "\n"]
+         " dark", " happy", " sad", " fast", " slow", " big", " small", " cats", " house", " wood", " day",
+         " night", ".", ",", "!", "\n"]
 V = len(VOCAB)
 
 MODELS = {

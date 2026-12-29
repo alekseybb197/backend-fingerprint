@@ -12,6 +12,7 @@ import secrets
 from collections import Counter
 from typing import Any
 
+from backend_fingerprint import integrity
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
@@ -31,6 +32,8 @@ HARMONY_BODY = "<|message|>"
 HARMONY_LP_TOKENS = 8
 # Если проба потеряла больше ответов, уцелели только случаи с коротким рассуждением — выборка смещена.
 MAX_LOST_SHARE = 0.2
+# Повторный снимок заменяет первый, только если собрал не меньше этой доли его семплов.
+MIN_RECHECK_SHARE = 0.9
 
 
 def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any],
@@ -118,8 +121,12 @@ async def collect(
     concurrency: int = 4,
     rng: random.Random | None = None,
     thinking: ThinkingMode = "as-is",
+    recheck: bool = True,
 ) -> Fingerprint:
+    """Снимает отпечаток. Если ответы испорчены, а запросы шли параллельно, снимок повторяется
+    с concurrency=1 (recheck=False отключает повтор); оба результата остаются в collection.integrity."""
     rng = rng or random.Random(secrets.randbits(64))
+    original_client, original_thinking = client, thinking
     # Копия: подобранный параметр не должен остаться в клиенте и сойти за пользовательский
     # при следующем сборе (stability снимает несколько отпечатков одним клиентом).
     client = copy.copy(client)
@@ -351,6 +358,27 @@ async def collect(
             fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append(text)
 
     await asyncio.gather(*(run(j) for j in jobs))
+
+    if fp.samples:
+        damage = {"concurrency": max(1, concurrency), **integrity.inspect(fp.samples)}
+        fp.collection["integrity"] = damage
+        if damage["damaged"]:
+            log.warning("%s", integrity.describe(damage))
+            if recheck and concurrency > 1:
+                log.warning("снимаю отпечаток заново с concurrency=1")
+                again = None
+                try:
+                    again = await collect(original_client, suite, label=label, trusted=trusted, concurrency=1,
+                                          rng=rng, thinking=original_thinking)
+                except (APIError, ThinkingError) as e:
+                    fp.notices.append(f"повторить снимок с concurrency=1 не удалось: {e}")
+                if again is not None:
+                    if sum(map(len, again.samples.values())) >= MIN_RECHECK_SHARE * damage["total"]:
+                        again.collection["integrity"]["parallel"] = damage
+                        again.notices[:0] = [integrity.describe_recheck(damage, again.collection["integrity"])]
+                        return again
+                    fp.notices.append("повторный снимок с concurrency=1 неполон, оставлен первый")
+            fp.notices.insert(0, integrity.describe(damage))
 
     # llama.cpp не отдаёт logprobs, если первый токен — неполный символ UTF-8 (эмодзи).
     # При temperature=0 это повторяется всегда: свойство endpoint, а не сбой сбора.
