@@ -12,7 +12,7 @@ import secrets
 import sys
 from pathlib import Path
 
-from backend_fingerprint import __version__, stats, template
+from backend_fingerprint import __version__, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -124,6 +124,8 @@ async def _collect(a: argparse.Namespace) -> int:
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
     print(f"  семейство токенизатора: {family_name(fp) or 'не определено'}")
     print(f"  шаблон чата: {template.describe(fp) or 'не определён'}")
+    for line in summary.render(fp.summary):
+        print(f"  {line}")
     for n in fp.notices:
         print(f"  · {n}", file=sys.stderr)
     for e in fp.errors[:5]:
@@ -261,7 +263,8 @@ def _calibrate(a: argparse.Namespace) -> int:
 
 def _fingerprint_show(a: argparse.Namespace) -> int:
     fp = _load_fp(a.ref, a.library)
-    result = fp.model_dump(include={"id", "label", "schema_version", "trusted", "created_at", "endpoint",
+    overview = summary.build(fp)  # пересчитывается: сводка в файле могла быть сделана старой версией
+    result = {"summary": overview} | fp.model_dump(include={"id", "label", "schema_version", "trusted", "created_at", "endpoint",
                                     "capabilities", "planned_probes", "collection", "errors", "notices"})
     result["probe_counts"] = {"tok": len(fp.tokenizer_deltas), "lp": len(fp.logprobs),
                               "smp": len(fp.samples), "beh": len(fp.behavior), "lat": len(fp.latency.ttft_ms),
@@ -269,8 +272,10 @@ def _fingerprint_show(a: argparse.Namespace) -> int:
     if a.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
+        print("\n".join(summary.render(overview)), end="\n\n")
         for key, value in result.items():
-            print(f"{key}: {value}")
+            if key != "summary":
+                print(f"{key}: {value}")
     return 0
 
 

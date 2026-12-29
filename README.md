@@ -174,6 +174,12 @@ backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 `collect` кладёт отпечаток туда же. Приоритет: `--library` → `$BACKEND_FINGERPRINT_LIBRARY` →
 `<корень настроек>/fingerprints`; `--root` поддерживается всеми командами библиотеки.
 
+### Сводка в отпечатке
+
+Файл отпечатка начинается с блока `summary`: `verdict` («без замечаний», «есть замечания», «подозрительно»), список
+`findings` и разделы `provider`, `speed`, `thinking`, `model`, `agent`. Посмотреть его, в том числе для старого
+снимка: `fingerprint show ФАЙЛ`. Замечания — повод проверить, а не доказательство (ADR-0011).
+
 ### 3a. Семейство модели без эталона
 
 ```bash

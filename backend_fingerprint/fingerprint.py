@@ -30,6 +30,8 @@ class LatencyStats(BaseModel):
 
 
 class Fingerprint(BaseModel):
+    # Первым в файле: сводка для человека, см. summary.py. Для сравнения не используется.
+    summary: dict[str, Any] = Field(default_factory=dict)
     schema_version: int = SCHEMA_VERSION
     id: str
     label: str  # например "qwen2.5-coder-32b-instruct@bf16"

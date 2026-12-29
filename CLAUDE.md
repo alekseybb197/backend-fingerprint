@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0010`.
+Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0011`.
 
 ## Структура
 
@@ -10,6 +10,7 @@
 - `backend_fingerprint/collector.py` — сбор отпечатка
 - `backend_fingerprint/stats.py` — JS для top-k logprobs, char-ngram признаки, MMD-тест
 - `backend_fingerprint/compare.py` — проверки, вердикт, `fingerprint_distance`, identify, вывод
+- `backend_fingerprint/summary.py` — сводка `summary` в начале отпечатка
 - `backend_fingerprint/agent.py` — сценарии с инструментами и текстовый ReAct
 - `backend_fingerprint/template.py` — шаблон чата по числу токенов: таблица, `template`
 - `backend_fingerprint/integrity.py` — поиск порчи в ответах

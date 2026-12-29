@@ -447,6 +447,10 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
     if by_name["mmd"].status == "fail" and by_name["integrity"].status == "warn":
         warnings.append("распределения ответов различаются, но в семплах есть порча: "
                         "провал mmd сам по себе не доказывает подмену")
+    limits = [((fp.summary or {}).get("provider") or {}).get("max_tokens_respected") for fp in (c, r)]
+    if False in limits and limits[0] != limits[1]:
+        warnings.append(f"max_tokens не соблюдает {'кандидат' if limits[0] is False else 'эталон'}: "
+                        "ответы разной длины, провал mmd может объясняться этим")
     if not r.trusted:
         warnings.append("эталон не помечен как trusted")
     if c.errors:

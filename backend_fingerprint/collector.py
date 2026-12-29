@@ -9,10 +9,12 @@ import logging
 import math
 import random
 import secrets
+import time
 from collections import Counter
+from statistics import median
 from typing import Any
 
-from backend_fingerprint import agent, integrity, template
+from backend_fingerprint import agent, integrity, summary, template
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
@@ -36,6 +38,8 @@ HARMONY_LP_TOKENS = 8
 MAX_LOST_SHARE = 0.2
 # Повторный снимок заменяет первый, только если собрал не меньше этой доли его семплов.
 MIN_RECHECK_SHARE = 0.9
+# Скорость под нагрузкой и соблюдение max_tokens видны только на ответах заметной длины.
+MIN_TIMED_TOKENS = 16
 
 
 def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any],
@@ -129,6 +133,7 @@ async def collect(
     с concurrency=1 (recheck=False отключает повтор); оба результата остаются в collection.integrity."""
     rng = rng or random.Random(secrets.randbits(64))
     original_client, original_thinking = client, thinking
+    started = time.monotonic()
     # Копия: подобранный параметр не должен остаться в клиенте и сойти за пользовательский
     # при следующем сборе (stability снимает несколько отпечатков одним клиентом).
     client = copy.copy(client)
@@ -215,10 +220,29 @@ async def collect(
             key = system_fp
             fp.observed_system_fingerprints[key] = fp.observed_system_fingerprints.get(key, 0) + 1
 
+    traffic: Counter[str] = Counter()
+    over_limit: Counter[str] = Counter()
+    rates: list[float] = []
+
+    def count_traffic(result: ChatResult, params: dict[str, Any]) -> None:
+        done, prompt = (result.usage.get(k) for k in ("completion_tokens", "prompt_tokens"))
+        traffic["requests"] += 1
+        traffic["prompt_tokens"] += prompt if isinstance(prompt, int) else 0
+        if not isinstance(done, int):
+            return
+        traffic["completion_tokens"] += done
+        if done >= MIN_TIMED_TOKENS and result.latency_s > 0:
+            rates.append(done / result.latency_s)
+        limit = params.get("max_tokens") or 0
+        if limit >= MIN_TIMED_TOKENS and params.get("n", 1) == 1:
+            over_limit["checked"] += 1
+            over_limit["exceeded"] += done > limit
+
     async def call(messages: list[dict[str, str]], **params: Any) -> ChatResult:
         async with sem:
             result = await client.chat(messages, **params)
         observe_metadata(result)
+        count_traffic(result, params)
         return result
 
     # --- проверка поддержки logprobs -----------------------------------
@@ -375,6 +399,9 @@ async def collect(
             fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append(text)
 
     await asyncio.gather(*(run(j) for j in jobs))
+    if rates:
+        fp.collection["load"] = {"concurrency": max(1, concurrency), "tps": round(median(rates), 1),
+                                 "answers": len(rates)}
 
     if fp.samples:
         damage = {"concurrency": max(1, concurrency), **integrity.inspect(fp.samples)}
@@ -393,6 +420,8 @@ async def collect(
                     if sum(map(len, again.samples.values())) >= MIN_RECHECK_SHARE * damage["total"]:
                         again.collection["integrity"]["parallel"] = damage
                         again.notices[:0] = [integrity.describe_recheck(damage, again.collection["integrity"])]
+                        again.collection["traffic"]["discarded_requests"] = traffic["requests"]
+                        again.summary = summary.build(again)
                         return again
                     fp.notices.append("повторный снимок с concurrency=1 неполон, оставлен первый")
             fp.notices.insert(0, integrity.describe(damage))
@@ -484,4 +513,11 @@ async def collect(
         | ({"lat:latency"} if fp.latency.ttft_ms else set())
     )
     fp.probe_hashes = {k: v for k, v in fp.probe_hashes.items() if k in have}
+    if over_limit["checked"]:
+        fp.collection["max_tokens_exceeded"] = {"checked": over_limit["checked"], "exceeded": over_limit["exceeded"]}
+    # Без замеров латентности и подбора режима рассуждений: это единицы запросов.
+    fp.collection["traffic"] = {"requests": traffic["requests"], "prompt_tokens": traffic["prompt_tokens"],
+                                "completion_tokens": traffic["completion_tokens"],
+                                "seconds": round(time.monotonic() - started, 1)}
+    fp.summary = summary.build(fp)
     return fp
