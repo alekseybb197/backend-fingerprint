@@ -24,9 +24,13 @@ REASONING_HEADROOM = 1024
 # Порядок важен: сначала самый распространённый способ (vLLM, SGLang, llama.cpp).
 DIALECTS: dict[str, dict[str, Any]] = {
     "chat_template_kwargs": {"chat_template_kwargs": {"enable_thinking": False, "thinking": False}},
+    # GigaChat 4: шаблон чата знает только имя reasoning.
+    "chat_template_kwargs.reasoning": {"chat_template_kwargs": {"reasoning": False}},
     "enable_thinking": {"enable_thinking": False},
     "thinking.type": {"thinking": {"type": "disabled"}},
     "reasoning_effort": {"reasoning_effort": "none"},
+    # Агрегаторы с форматом OpenRouter.
+    "reasoning.enabled": {"reasoning": {"enabled": False}},
 }
 
 
@@ -44,7 +48,7 @@ class ThinkingError(RuntimeError):
 def user_controls_thinking(extra_body: dict[str, Any]) -> bool:
     """Пользователь уже задал режим сам — его параметры не трогаем."""
     kwargs = extra_body.get("chat_template_kwargs")
-    if isinstance(kwargs, dict) and {"enable_thinking", "thinking"} & kwargs.keys():
+    if isinstance(kwargs, dict) and {"enable_thinking", "thinking", "reasoning"} & kwargs.keys():
         return True
     return bool({"enable_thinking", "thinking", "reasoning_effort", "reasoning"} & extra_body.keys())
 

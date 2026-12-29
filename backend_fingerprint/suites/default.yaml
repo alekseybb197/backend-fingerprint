@@ -46,6 +46,33 @@ tokenizer:
     - id: diacritics
       text: "Ångström façade naïve coöperate São Paulo Łódź Ærøskøbing"
 
+# 1a. Шаблон чата: что он добавляет вокруг сообщений (ADR-0009). Сравнивается число токенов
+#     относительно baseline; отказ сервера принять сообщения — тоже признак.
+template:
+  probes:
+    - id: sys
+      messages: [{role: system, content: "a"}, {role: user, content: "a"}]
+    - id: sys_empty
+      messages: [{role: system, content: ""}, {role: user, content: "a"}]
+    - id: dialog
+      messages: [{role: user, content: "a"}, {role: assistant, content: "a"}, {role: user, content: "a"}]
+    - id: two_users
+      messages: [{role: user, content: "a"}, {role: user, content: "a"}]
+    - id: late_sys
+      messages: [{role: user, content: "a"}, {role: system, content: "a"}, {role: user, content: "a"}]
+    - id: old_think
+      messages:
+        - {role: user, content: "a"}
+        - {role: assistant, content: "<think>\nb b b b b\n</think>\n\na"}
+        - {role: user, content: "a"}
+    - id: developer
+      messages: [{role: developer, content: "a"}, {role: user, content: "a"}]
+    - id: tool
+      messages: [{role: user, content: "a"}]
+      tools:
+        - type: function
+          function: {name: f, description: d, parameters: {type: object, properties: {}}}
+
 # 2. Logprobs первого токена. Лучшие пробы — с «размытым» распределением, где
 #    модель выбирает из многих вариантов: оно уникально для конкретных весов.
 logprobs:
@@ -153,3 +180,10 @@ latency:
   runs: 5
   prompt: "Explain in about 150 words how TCP congestion control works."
   max_tokens: 200
+
+# 6. Работа с инструментами (ADR-0010): шесть сценариев с вызовом функций и два в текстовом ReAct.
+#    Сами сценарии заданы в agent.py; в сравнении моделей не участвуют.
+agent:
+  repeats: 3
+  max_steps: 6
+  max_tokens: 512

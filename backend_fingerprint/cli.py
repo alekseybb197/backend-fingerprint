@@ -12,7 +12,7 @@ import secrets
 import sys
 from pathlib import Path
 
-from backend_fingerprint import __version__, stats
+from backend_fingerprint import __version__, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -100,6 +100,8 @@ def _endpoint_args(a: argparse.Namespace):
         raise CLIError(f"--extra-body: невалидный JSON: {e}") from None
     if extra is not None and not isinstance(extra, dict):
         raise CLIError("--extra-body должен быть JSON-объектом")
+    if getattr(a, "no_agent", False):
+        suite.agent = None
     base_url, model, api_key, warnings = _resolve_endpoint(a)
     for w in warnings:
         print(f"предупреждение: {w}", file=sys.stderr)
@@ -111,7 +113,7 @@ async def _collect(a: argparse.Namespace) -> int:
     async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
                           rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
         fp = await collect(client, suite, label=a.label, trusted=a.trusted, concurrency=a.concurrency,
-                           thinking=a.thinking)
+                           thinking=a.thinking, recheck=not a.no_recheck)
     out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
     if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
         out = out / f"{fp.id}.json"
@@ -121,6 +123,9 @@ async def _collect(a: argparse.Namespace) -> int:
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
     print(f"  семейство токенизатора: {family_name(fp) or 'не определено'}")
+    print(f"  шаблон чата: {template.describe(fp) or 'не определён'}")
+    for line in summary.render(fp.summary):
+        print(f"  {line}")
     for n in fp.notices:
         print(f"  · {n}", file=sys.stderr)
     for e in fp.errors[:5]:
@@ -227,13 +232,13 @@ async def _stability(a: argparse.Namespace) -> int:
     if not 2 <= a.runs <= 50 or not 0 <= a.threshold <= 1:
         raise CLIError("--runs: от 2 до 50; --threshold: от 0 до 1")
     suite, base_url, model, api_key, extra = _endpoint_args(a)
-    suite.latency = None
+    suite.latency = suite.agent = None
     if not any((suite.tokenizer, suite.logprobs, suite.sampling)):
         raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
     async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
                           rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
         fps = [await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency,
-                           thinking=a.thinking)
+                           thinking=a.thinking, recheck=False)
                for i in range(a.runs)]
     result = summarize(fps, a.threshold)
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -258,7 +263,8 @@ def _calibrate(a: argparse.Namespace) -> int:
 
 def _fingerprint_show(a: argparse.Namespace) -> int:
     fp = _load_fp(a.ref, a.library)
-    result = fp.model_dump(include={"id", "label", "schema_version", "trusted", "created_at", "endpoint",
+    overview = summary.build(fp)  # пересчитывается: сводка в файле могла быть сделана старой версией
+    result = {"summary": overview} | fp.model_dump(include={"id", "label", "schema_version", "trusted", "created_at", "endpoint",
                                     "capabilities", "planned_probes", "collection", "errors", "notices"})
     result["probe_counts"] = {"tok": len(fp.tokenizer_deltas), "lp": len(fp.logprobs),
                               "smp": len(fp.samples), "beh": len(fp.behavior), "lat": len(fp.latency.ttft_ms),
@@ -266,8 +272,10 @@ def _fingerprint_show(a: argparse.Namespace) -> int:
     if a.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
+        print("\n".join(summary.render(overview)), end="\n\n")
         for key, value in result.items():
-            print(f"{key}: {value}")
+            if key != "summary":
+                print(f"{key}: {value}")
     return 0
 
 
@@ -287,6 +295,25 @@ def _family(a: argparse.Namespace) -> int:
     if not rows:
         print("  пробы сняты не набором default — сравнить с таблицей нельзя")
     print(f"шаг logits: 1/{1 / step:.0f}, похоже на {result['precision_hint']}" if step else "шаг logits: не определён")
+    return 0
+
+
+def _template(a: argparse.Namespace) -> int:
+    fp = _load_fp(a.ref, a.library)
+    rows = template.rank_templates(fp)
+    result = {"id": fp.id, "label": fp.label, "template": template.describe(fp),
+              "name_mismatch": template.name_mismatch(fp), "features": template.features(fp), "ranking": rows[:a.top]}
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(f"{fp.label} ({fp.id})")
+    print(f"шаблон чата: {result['template'] or 'в таблице не найден'}")
+    if result["name_mismatch"]:
+        print(f"⚠️  {result['name_mismatch']}")
+    print("признаки: " + (", ".join(f"{k}={v}" for k, v in result["features"].items()) or "пробы не из набора default"))
+    for r in result["ranking"]:
+        mode = f" ({template.MODES[r['mode']]})" if r["mode"] else ""
+        print(f"  {r['matched']:>2}/{r['total']}  {r['template']}{mode}")
     return 0
 
 
@@ -406,6 +433,9 @@ def build_parser() -> argparse.ArgumentParser:
     endpoint_args(c, 1.0)
     c.add_argument("--label", required=True, help="метка модели")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
+    c.add_argument("--no-agent", action="store_true", help="не проверять работу с инструментами")
+    c.add_argument("--no-recheck", action="store_true",
+                   help="не переснимать с concurrency=1, если ответы испорчены (порча всё равно отмечается)")
     c.add_argument("--out", help="файл или каталог (по умолчанию <корень настроек>/fingerprints/<id>.json)")
 
     st = sub.add_parser("stability", help="измерить разброс серии снимков одного эндпоинта")
@@ -437,6 +467,12 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("--thresholds", help="YAML с порогами")
     k.add_argument("--json", action="store_true")
     lib_arg(k)
+
+    tp = sub.add_parser("template", help="определить шаблон чата по числу токенов (эталон не нужен)")
+    tp.add_argument("ref", help="файл, id или label")
+    tp.add_argument("--top", type=int, default=3)
+    tp.add_argument("--json", action="store_true")
+    lib_arg(tp)
 
     i = sub.add_parser("identify", help="найти ближайшие отпечатки в библиотеке (= library match)")
     i.add_argument("candidate")
@@ -516,6 +552,8 @@ def main(argv: list[str] | None = None) -> int:
             return _fingerprint_show(a)
         if a.cmd == "family":
             return _family(a)
+        if a.cmd == "template":
+            return _template(a)
         if a.cmd == "compare":
             return _compare_cmd(a.candidate, a.reference, a)
         if a.cmd == "identify":

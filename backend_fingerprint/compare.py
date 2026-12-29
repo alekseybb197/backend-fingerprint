@@ -9,7 +9,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
-from backend_fingerprint import stats
+from backend_fingerprint import integrity, stats, template
 from backend_fingerprint.family import SERVER_DEPENDENT, family_name, same_family
 from backend_fingerprint.fingerprint import Fingerprint, Library, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS
@@ -279,7 +279,7 @@ def check_latency(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult
 def check_collection(c: Fingerprint, th: Thresholds) -> CheckResult:
     """Отделяет реальное сходство от сходства на случайно уцелевших запросах."""
     actual = {"tok": len(c.tokenizer_deltas), "lp": len(c.logprobs),
-              "smp": len(c.samples), "beh": len(c.behavior)}
+              "smp": len(c.samples), "beh": len(c.behavior), "tpl": len(c.template)}
     planned = {k: v for k, v in c.planned_probes.items() if v > 0}
     if not planned:
         return CheckResult(name="collection", status="skip",
@@ -350,6 +350,31 @@ def check_diagnostics(c: Fingerprint, r: Fingerprint, name: str, kind: str) -> C
                        metrics={"probes": len(ids), "different_probes": mismatches})
 
 
+def check_integrity(c: Fingerprint, r: Fingerprint) -> CheckResult:
+    """Порча ответов. Считается по семплам, поэтому работает и на снимках, снятых до появления проверки."""
+    if not c.samples:
+        return CheckResult(name="integrity", status="skip", detail="нет семплов")
+    mine, theirs = integrity.inspect(c.samples), integrity.inspect(r.samples)
+    parallel = (c.collection.get("integrity") or {}).get("parallel")
+    metrics = {k: mine[k] for k in ("flagged", "total", "reasons", "probes", "examples")}
+    metrics.update(reference_flagged=theirs["flagged"], reference_total=theirs["total"])
+    problems = []
+    if mine["damaged"] and (not theirs["damaged"] or integrity.more_damaged(mine, theirs)):
+        problems.append("у кандидата " + integrity.describe(mine))
+    elif theirs["damaged"] and not mine["damaged"]:
+        problems.append("у эталона " + integrity.describe(theirs))
+    # Порча, исчезнувшая при concurrency=1, — свойство провайдера: чистый повторный снимок её не отменяет.
+    if parallel and integrity.more_damaged(parallel, mine):
+        metrics["parallel_flagged"] = parallel["flagged"]
+        problems.append(f"до пересъёмки с concurrency=1 у кандидата {integrity.describe(parallel)}")
+    if problems:
+        return CheckResult(name="integrity", status="warn", metrics=metrics, detail="; ".join(problems))
+    detail = ("ответы испорчены в той же мере, что у эталона" if mine["damaged"]
+              else integrity.describe_localized(mine) if mine["localized"]
+              else f"порчи ответов не видно: подозрительных {mine['flagged']} из {mine['total']}")
+    return CheckResult(name="integrity", status="pass", metrics=metrics, detail=detail)
+
+
 def check_family(c: Fingerprint, r: Fingerprint) -> CheckResult:
     """Семейство по токенизатору. Отвечает на другой вопрос, чем вердикт, и провалить его не может."""
     status, matched, total, mismatches = same_family(c, r)
@@ -363,6 +388,25 @@ def check_family(c: Fingerprint, r: Fingerprint) -> CheckResult:
     }[status]
     return CheckResult(name="family", metrics=metrics, detail=detail,
                        status="pass" if status == "same" else "warn" if status == "different" else "skip")
+
+
+def check_template(c: Fingerprint, r: Fingerprint) -> CheckResult:
+    """Шаблон чата. Справочная проверка: говорит о разметке запроса, а не о весах."""
+    ids = [i for i in _common(c, r, "tpl") if i in c.template and i in r.template]
+    mismatches = [{"probe": i, "candidate": c.template[i], "reference": r.template[i]}
+                  for i in ids if c.template[i] != r.template[i]]
+    metrics = {"probes": len(ids), "candidate_template": template.describe(c),
+               "reference_template": template.describe(r), "mismatches": mismatches}
+    problems = []
+    if mismatches:
+        problems.append(f"шаблоны чата различаются: {len(mismatches)} из {len(ids)} проб")
+    if text := template.name_mismatch(c):
+        problems.append(text)
+    if problems:
+        return CheckResult(name="template", status="warn", metrics=metrics, detail="; ".join(problems))
+    if not ids:
+        return CheckResult(name="template", status="skip", metrics=metrics, detail="нет общих структурных проб")
+    return CheckResult(name="template", status="pass", metrics=metrics, detail=f"шаблон чата общий: {len(ids)} проб")
 
 
 def _relation(checks: dict[str, CheckResult]) -> Relation:
@@ -384,8 +428,10 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
     rng = rng or np.random.default_rng()
     checks = [
         check_collection(c, th),
+        check_integrity(c, r),
         check_tokenizer(c, r, th),
         check_family(c, r),
+        check_template(c, r),
         check_logprobs(c, r, th),
         check_mmd(c, r, th, rng),
         check_behavior(c, r, th),
@@ -397,6 +443,14 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
     lp = next(x for x in checks if x.name == "logprobs")
     if lp.status == "skip":
         warnings.append(f"проверка logprobs пропущена: {lp.detail}")
+    by_name = {x.name: x for x in checks}
+    if by_name["mmd"].status == "fail" and by_name["integrity"].status == "warn":
+        warnings.append("распределения ответов различаются, но в семплах есть порча: "
+                        "провал mmd сам по себе не доказывает подмену")
+    limits = [((fp.summary or {}).get("provider") or {}).get("max_tokens_respected") for fp in (c, r)]
+    if False in limits and limits[0] != limits[1]:
+        warnings.append(f"max_tokens не соблюдает {'кандидат' if limits[0] is False else 'эталон'}: "
+                        "ответы разной длины, провал mmd может объясняться этим")
     if not r.trusted:
         warnings.append("эталон не помечен как trusted")
     if c.errors:
@@ -521,11 +575,13 @@ def render_report(rep: Report) -> str:
     ]
     for ch in rep.checks:
         lines.append(f"{ICON[ch.status]} {ch.name:<10} {ch.detail}")
-        keys = [k for k in ch.metrics if k not in ("mismatches", "per_probe", "samples", "worst_probes")]
+        keys = [k for k in ch.metrics if k not in ("mismatches", "per_probe", "samples", "worst_probes", "examples")]
         if keys:
             lines.append("      " + ", ".join(f"{k}={ch.metrics[k]}" for k in keys))
         for m in ch.metrics.get("mismatches", [])[:5]:
             lines.append(f"      ≠ {m['probe']}: {m['candidate']} vs {m['reference']}")
+        for e in ch.metrics.get("examples", []):
+            lines.append(f"      ? {e['probe']}: {e['reason']}: {e['text']}")
     for w in rep.warnings:
         lines.append(f"⚠️  {w}")
     return "\n".join(lines)

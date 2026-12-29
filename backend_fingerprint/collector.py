@@ -9,9 +9,12 @@ import logging
 import math
 import random
 import secrets
+import time
 from collections import Counter
+from statistics import median
 from typing import Any
 
+from backend_fingerprint import agent, integrity, summary, template
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
@@ -24,6 +27,8 @@ log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
 # Ответы, которыми endpoint сообщает «параметр не поддерживается», а не временный сбой.
 UNSUPPORTED_STATUSES = {400, 404, 422, 501}
+# Отказ принять сообщения структурной пробы. llama.cpp отвечает на ошибку шаблона кодом 500.
+TEMPLATE_REJECTED = {400, 422, 500, 501}
 # Формат harmony (gpt-oss): ответ начинается служебным заголовком <|channel|>analysis<|message|>,
 # вероятность которого всегда 1. Сигнал о весах несёт только первый токен после него.
 HARMONY_START = "<|channel|>"
@@ -31,6 +36,10 @@ HARMONY_BODY = "<|message|>"
 HARMONY_LP_TOKENS = 8
 # Если проба потеряла больше ответов, уцелели только случаи с коротким рассуждением — выборка смещена.
 MAX_LOST_SHARE = 0.2
+# Повторный снимок заменяет первый, только если собрал не меньше этой доли его семплов.
+MIN_RECHECK_SHARE = 0.9
+# Скорость под нагрузкой и соблюдение max_tokens видны только на ответах заметной длины.
+MIN_TIMED_TOKENS = 16
 
 
 def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any],
@@ -118,8 +127,13 @@ async def collect(
     concurrency: int = 4,
     rng: random.Random | None = None,
     thinking: ThinkingMode = "as-is",
+    recheck: bool = True,
 ) -> Fingerprint:
+    """Снимает отпечаток. Если ответы испорчены, а запросы шли параллельно, снимок повторяется
+    с concurrency=1 (recheck=False отключает повтор); оба результата остаются в collection.integrity."""
     rng = rng or random.Random(secrets.randbits(64))
+    original_client, original_thinking = client, thinking
+    started = time.monotonic()
     # Копия: подобранный параметр не должен остаться в клиенте и сойти за пользовательский
     # при следующем сборе (stability снимает несколько отпечатков одним клиентом).
     client = copy.copy(client)
@@ -162,6 +176,8 @@ async def collect(
         fp.notices.append("сокращение рассуждений не уменьшило расход токенов на пробном запросе: "
                           "провайдер мог проигнорировать параметр")
     raw_tok: dict[str, int] = {}
+    raw_tpl: dict[str, int | str] = {}
+    usage_zero: list[str] = []
     # Пустой ответ бывает двух видов. finish_reason=stop без рассуждения — модель сама
     # завершила ответ, это наблюдение. Всё остальное (length, рассуждение без ответа,
     # неизвестная причина) — потеря данных, и в выборку она не попадает.
@@ -204,10 +220,29 @@ async def collect(
             key = system_fp
             fp.observed_system_fingerprints[key] = fp.observed_system_fingerprints.get(key, 0) + 1
 
+    traffic: Counter[str] = Counter()
+    over_limit: Counter[str] = Counter()
+    rates: list[float] = []
+
+    def count_traffic(result: ChatResult, params: dict[str, Any]) -> None:
+        done, prompt = (result.usage.get(k) for k in ("completion_tokens", "prompt_tokens"))
+        traffic["requests"] += 1
+        traffic["prompt_tokens"] += prompt if isinstance(prompt, int) else 0
+        if not isinstance(done, int):
+            return
+        traffic["completion_tokens"] += done
+        if done >= MIN_TIMED_TOKENS and result.latency_s > 0:
+            rates.append(done / result.latency_s)
+        limit = params.get("max_tokens") or 0
+        if limit >= MIN_TIMED_TOKENS and params.get("n", 1) == 1:
+            over_limit["checked"] += 1
+            over_limit["exceeded"] += done > limit
+
     async def call(messages: list[dict[str, str]], **params: Any) -> ChatResult:
         async with sem:
             result = await client.chat(messages, **params)
         observe_metadata(result)
+        count_traffic(result, params)
         return result
 
     # --- проверка поддержки logprobs -----------------------------------
@@ -247,6 +282,7 @@ async def collect(
     # а реальные сетевые ошибки больше не исчезают вместе с пустыми пробами.
     fp.planned_probes = {
         "tok": len(suite.tokenizer.probes) if suite.tokenizer else 0,
+        **({"tpl": len(suite.template.probes)} if suite.template else {}),
         "lp": len(suite.logprobs.probes) if suite.logprobs and fp.capabilities["logprobs"] else 0,
         "smp": len(suite.sampling.probes) if suite.sampling else 0,
         "beh": len(suite.behavior.probes) if suite.behavior else 0,
@@ -258,6 +294,10 @@ async def collect(
         jobs.append(("base", "baseline", suite.messages(suite.tokenizer.baseline), {"max_tokens": 1, "temperature": 0}))
         for p in suite.tokenizer.probes:
             jobs.append(("tok", p.id, suite.messages(p.text), {"max_tokens": 1, "temperature": 0}))
+    if suite.template:
+        for p in suite.template.probes:
+            jobs.append(("tpl", p.id, p.messages, {"max_tokens": 1, "temperature": 0,
+                                                   **({"tools": p.tools} if p.tools else {})}))
     if suite.logprobs and fp.capabilities["logprobs"]:
         lpp = {"max_tokens": lp_max_tokens, "temperature": 0, "logprobs": True, "top_logprobs": suite.logprobs.top_k}
         for p in suite.logprobs.probes:
@@ -302,16 +342,24 @@ async def collect(
         except APIError as e:
             if kind == "cap" and e.status in UNSUPPORTED_STATUSES:
                 fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append("не поддерживается")
+            elif kind == "tpl" and e.status in TEMPLATE_REJECTED:
+                raw_tpl[pid] = template.ERROR
             else:
                 err(f"{kind}:{pid}: {e}")
             return
-        if kind in ("base", "tok"):
+        if kind in ("base", "tok", "tpl"):
             pt = res.usage.get("prompt_tokens")
             if not isinstance(pt, int):
                 err(f"{kind}:{pid}: нет usage.prompt_tokens")
                 return
+            if pt <= 0:
+                # Провайдер ответил, но запрос не посчитал: например, ответил фильтр, а не модель.
+                usage_zero.append(pid)
+                return
             if kind == "base":
                 fp.tokenizer_baseline = pt
+            elif kind == "tpl":
+                raw_tpl[pid] = pt
             else:
                 raw_tok[pid] = pt
         elif kind == "lp":
@@ -351,6 +399,34 @@ async def collect(
             fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append(text)
 
     await asyncio.gather(*(run(j) for j in jobs))
+    if rates:
+        fp.collection["load"] = {"concurrency": max(1, concurrency), "tps": round(median(rates), 1),
+                                 "answers": len(rates)}
+
+    if fp.samples:
+        damage = {"concurrency": max(1, concurrency), **integrity.inspect(fp.samples)}
+        fp.collection["integrity"] = damage
+        if damage["damaged"]:
+            log.warning("%s", integrity.describe(damage))
+            if recheck and concurrency > 1:
+                log.warning("снимаю отпечаток заново с concurrency=1")
+                again = None
+                try:
+                    again = await collect(original_client, suite, label=label, trusted=trusted, concurrency=1,
+                                          rng=rng, thinking=original_thinking)
+                except (APIError, ThinkingError) as e:
+                    fp.notices.append(f"повторить снимок с concurrency=1 не удалось: {e}")
+                if again is not None:
+                    if sum(map(len, again.samples.values())) >= MIN_RECHECK_SHARE * damage["total"]:
+                        again.collection["integrity"]["parallel"] = damage
+                        again.notices[:0] = [integrity.describe_recheck(damage, again.collection["integrity"])]
+                        again.collection["traffic"]["discarded_requests"] = traffic["requests"]
+                        again.summary = summary.build(again)
+                        return again
+                    fp.notices.append("повторный снимок с concurrency=1 неполон, оставлен первый")
+            fp.notices.insert(0, integrity.describe(damage))
+        elif damage["localized"]:
+            fp.notices.append(integrity.describe_localized(damage))
 
     # llama.cpp не отдаёт logprobs, если первый токен — неполный символ UTF-8 (эмодзи).
     # При temperature=0 это повторяется всегда: свойство endpoint, а не сбой сбора.
@@ -384,6 +460,17 @@ async def collect(
 
     if fp.tokenizer_baseline is not None:
         fp.tokenizer_deltas = {k: v - fp.tokenizer_baseline for k, v in sorted(raw_tok.items())}
+        fp.template = {k: v if v == template.ERROR else v - fp.tokenizer_baseline
+                       for k, v in sorted(raw_tpl.items())}
+    if usage_zero:
+        fp.collection["usage_zero"] = sorted(usage_zero)
+        fp.notices.append(f"провайдер сообщил prompt_tokens=0, пробы отброшены: {', '.join(sorted(usage_zero))}")
+    if mismatch := template.name_mismatch(fp):
+        fp.notices.insert(0, mismatch)
+
+    if suite.agent:
+        fp.agent = await agent.evaluate(call, repeats=suite.agent.repeats, max_steps=suite.agent.max_steps,
+                                        max_tokens=suite.agent.max_tokens + headroom, on_error=err)
 
     # --- латентность: последовательно, чтобы не мерить собственную конкуренцию запросов
     if suite.latency:
@@ -418,6 +505,7 @@ async def collect(
     have = (
         {f"tok:{k}" for k in fp.tokenizer_deltas}
         | ({"base:baseline"} if fp.tokenizer_baseline is not None else set())
+        | {f"tpl:{k}" for k in fp.template}
         | {f"lp:{k}" for k in fp.logprobs}
         | {f"smp:{k}" for k in fp.samples}
         | {f"beh:{k}" for k in fp.behavior}
@@ -425,4 +513,11 @@ async def collect(
         | ({"lat:latency"} if fp.latency.ttft_ms else set())
     )
     fp.probe_hashes = {k: v for k, v in fp.probe_hashes.items() if k in have}
+    if over_limit["checked"]:
+        fp.collection["max_tokens_exceeded"] = {"checked": over_limit["checked"], "exceeded": over_limit["exceeded"]}
+    # Без замеров латентности и подбора режима рассуждений: это единицы запросов.
+    fp.collection["traffic"] = {"requests": traffic["requests"], "prompt_tokens": traffic["prompt_tokens"],
+                                "completion_tokens": traffic["completion_tokens"],
+                                "seconds": round(time.monotonic() - started, 1)}
+    fp.summary = summary.build(fp)
     return fp
