@@ -10,11 +10,19 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from backend_fingerprint import stats
+from backend_fingerprint.family import SERVER_DEPENDENT, family_name, same_family
 from backend_fingerprint.fingerprint import Fingerprint, Library, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS
 
 Status = Literal["pass", "warn", "fail", "skip"]
 Verdict = Literal["pass", "warn", "fail", "inconclusive"]
+Relation = Literal["same_model", "same_family", "different_family", "unknown"]
+RELATION_TEXT: dict[str, str] = {
+    "same_model": "та же модель: отличий не найдено (это не доказательство)",
+    "same_family": "то же семейство, но отличается модель, сборка или настройки",
+    "different_family": "другое семейство",
+    "unknown": "данных недостаточно",
+}
 HARD_CHECKS = ("tokenizer", "logprobs", "mmd")
 
 
@@ -51,6 +59,7 @@ class Report(BaseModel):
     reference_id: str
     reference_label: str
     verdict: Verdict
+    relation: Relation = "unknown"  # справочный вывод, на verdict не влияет
     checks: list[CheckResult]
     warnings: list[str] = Field(default_factory=list)
 
@@ -108,8 +117,10 @@ def check_tokenizer(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResu
         overhead = c.tokenizer_baseline - r.tokenizer_baseline
         metrics["template_overhead_delta"] = overhead
     if match < th.tokenizer_min_match:
-        return CheckResult(name="tokenizer", status="fail", metrics=metrics,
-                           detail=f"usage несовместим с эталонным токенизатором: {len(mism)}/{len(ids)} проб расходятся")
+        detail = f"usage несовместим с эталонным токенизатором: {len(mism)}/{len(ids)} проб расходятся"
+        if {m["probe"] for m in mism} <= SERVER_DEPENDENT:
+            detail += "; расходятся только пробы, зависящие от сервера, — сверьте движок и его версию с эталоном"
+        return CheckResult(name="tokenizer", status="fail", metrics=metrics, detail=detail)
     if overhead is not None and abs(overhead) > th.template_overhead_warn:
         return CheckResult(name="tokenizer", status="warn", metrics=metrics,
                            detail=f"usage согласован с токенизатором, но накладные расходы шаблона отличаются на {overhead} ток. "
@@ -339,6 +350,32 @@ def check_diagnostics(c: Fingerprint, r: Fingerprint, name: str, kind: str) -> C
                        metrics={"probes": len(ids), "different_probes": mismatches})
 
 
+def check_family(c: Fingerprint, r: Fingerprint) -> CheckResult:
+    """Семейство по токенизатору. Отвечает на другой вопрос, чем вердикт, и провалить его не может."""
+    status, matched, total, mismatches = same_family(c, r)
+    names = {"candidate_family": family_name(c), "reference_family": family_name(r)}
+    metrics = {"matched": matched, "probes": total, **names, "mismatches": mismatches[:10]}
+    detail = {
+        "same": f"токенизатор общий: {matched}/{total}; размер и версию модели это не подтверждает",
+        "different": f"разные токенизаторы: совпало {matched}/{total}",
+        "unclear": f"неясно: совпало {matched}/{total}",
+        "unknown": f"мало общих проб токенизатора: {total}",
+    }[status]
+    return CheckResult(name="family", metrics=metrics, detail=detail,
+                       status="pass" if status == "same" else "warn" if status == "different" else "skip")
+
+
+def _relation(checks: dict[str, CheckResult]) -> Relation:
+    family, lp, mmd = (checks[k].status for k in ("family", "logprobs", "mmd"))
+    if family == "warn":
+        return "different_family"
+    if lp == "pass" and mmd != "fail":
+        return "same_model"
+    if family == "pass" and "fail" in (lp, mmd):
+        return "same_family"
+    return "unknown"
+
+
 # --- итог ---------------------------------------------------------------
 
 def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
@@ -348,6 +385,7 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
     checks = [
         check_collection(c, th),
         check_tokenizer(c, r, th),
+        check_family(c, r),
         check_logprobs(c, r, th),
         check_mmd(c, r, th, rng),
         check_behavior(c, r, th),
@@ -373,6 +411,11 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
     if None not in shares and (shares[0] >= 0.5) != (shares[1] >= 0.5):
         warnings.append(f"разный режим рассуждений (доля ответов с рассуждением {shares[0]:.0%} и {shares[1]:.0%}): "
                         "расхождение logprobs и семплов может объясняться им, а не подменой")
+    steps = [stats.logit_step([x for reps in fp.logprobs.values() for x in reps]) for fp in (c, r)]
+    hints = [stats.precision_hint(s) for s in steps]
+    if None not in hints and hints[0] != hints[1]:
+        warnings.append(f"разная точность logits: шаг 1/{1 / steps[0]:.0f} (похоже на {hints[0]}) у кандидата и "
+                        f"1/{1 / steps[1]:.0f} (похоже на {hints[1]}) у эталона — возможно, другая сборка или квантизация")
     if c.schema_version == 1 or r.schema_version == 1:
         warnings.append("снимок schema_version=1 не содержит полного контекста и плана сбора")
 
@@ -391,7 +434,7 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
     return Report(
         created_at=utcnow(), candidate_id=c.id, candidate_endpoint=c.endpoint.base_url,
         candidate_model=c.endpoint.model, reference_id=r.id, reference_label=r.label,
-        verdict=verdict, checks=checks, warnings=warnings,
+        verdict=verdict, relation=_relation({x.name: x for x in checks}), checks=checks, warnings=warnings,
     )
 
 
@@ -473,6 +516,7 @@ def render_report(rep: Report) -> str:
         f"Кандидат: {rep.candidate_model} @ {rep.candidate_endpoint}",
         f"Эталон:   {rep.reference_label} ({rep.reference_id})",
         f"Вердикт:  {ICON[rep.verdict]} {rep.verdict.upper()}",
+        f"Вывод:    {RELATION_TEXT[rep.relation]}",
         "",
     ]
     for ch in rep.checks:

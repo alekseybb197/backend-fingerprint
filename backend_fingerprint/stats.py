@@ -162,3 +162,26 @@ def distribution_similarity(x: dict[str, list[str]], y: dict[str, list[str]]) ->
         return None
     K, lab, grp, n_groups = built
     return distribution_similarity_from(K, lab, grp, n_groups)
+
+
+def logit_step(reps: list[dict[str, float]]) -> float | None:
+    """Шаг сетки logits по разностям logprobs внутри top-k; None — сетки нет или мало данных.
+
+    vLLM считает logits в точности модели: у BF16 соседние значения отстоят на 1/8–1/16, у FP16 —
+    на 1/64–1/128 (для величин 8–32). llama.cpp считает в FP32, и сетка не видна.
+    """
+    diffs = [max(d.values()) - v for d in reps if d for v in d.values()]
+    diffs = [x for x in diffs if 0 < x < 100]
+    if len(diffs) < 100:
+        return None
+    for power in range(2, 9):
+        step = 2.0 ** -power
+        if sum(abs(x / step - round(x / step)) * step < 1e-4 for x in diffs) >= 0.98 * len(diffs):
+            return step
+    return None
+
+
+def precision_hint(step: float | None) -> str | None:
+    if step is None:
+        return None
+    return "BF16" if step >= 1 / 32 else "FP16"

@@ -14,7 +14,7 @@ from typing import Any
 
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
-from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite
+from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
 from backend_fingerprint.thinking import (
     REASONING_HEADROOM, ThinkingError, ThinkingMode, choice_thinks, disable_thinking, limit_thinking,
     user_controls_thinking,
@@ -52,13 +52,7 @@ def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any
     context_hash = hashlib.sha256(canonical.encode()).hexdigest()
     if not extra_body:
         return dict(probe_hashes), context_hash
-    bound = {
-        key: hashlib.sha256(json.dumps(
-            {"probe_hash": value, "request_context": context_hash}, sort_keys=True
-        ).encode()).hexdigest()[:16]
-        for key, value in probe_hashes.items()
-    }
-    return bound, context_hash
+    return {key: bound_hash(value, context_hash) for key, value in probe_hashes.items()}, context_hash
 
 
 def _logprob_tokens(data: dict[str, Any]) -> list[Any]:

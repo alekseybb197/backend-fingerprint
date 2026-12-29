@@ -210,6 +210,13 @@ class Suite(BaseModel):
         return s
 
 
+def bound_hash(probe_hash: str, context_sha256: str) -> str:
+    """Хеш пробы, привязанный к непустому контексту запроса."""
+    return hashlib.sha256(json.dumps(
+        {"probe_hash": probe_hash, "request_context": context_sha256}, sort_keys=True
+    ).encode()).hexdigest()[:16]
+
+
 def package_dir() -> Path:
     """Каталог пакета; в сборке PyInstaller (onefile) данные распакованы в sys._MEIPASS."""
     base = getattr(sys, "_MEIPASS", None)
