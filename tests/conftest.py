@@ -11,7 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fake_provider import create_fake_app  # noqa: E402
+from fake_provider import fake_transport  # noqa: E402
 from backend_fingerprint.client import ChatClient  # noqa: E402
 from backend_fingerprint.collector import collect  # noqa: E402
 from backend_fingerprint.probes import Suite  # noqa: E402
@@ -46,7 +46,7 @@ def suite() -> Suite:
 
 
 def fake_http(seed: int = 0) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_fake_app(seed)), timeout=30)
+    return httpx.AsyncClient(transport=fake_transport(seed), timeout=30)
 
 
 def collect_sync(model: str, suite: Suite, *, label: str, seed: int, trusted: bool = False,

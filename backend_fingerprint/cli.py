@@ -1,4 +1,4 @@
-"""CLI: collect / compare / identify / scan / library / suites / serve."""
+"""CLI: collect / compare / identify / scan / library / suites / backends."""
 from __future__ import annotations
 
 import argparse
@@ -338,17 +338,6 @@ def _backends_check(a: argparse.Namespace) -> int:
     return 1 if res.errors else 0
 
 
-def _serve(a: argparse.Namespace) -> int:
-    import uvicorn
-    from backend_fingerprint.service import create_app, load_config
-    cfg = load_config(a.config)
-    if a.root is not None:
-        cfg = cfg.model_copy(update={"root": a.root})
-    app = create_app(cfg)
-    uvicorn.run(app, host=a.host, port=a.port, log_level=a.log_level)
-    return 0
-
-
 # --- парсер -----------------------------------------------------------------
 
 def _positive(raw: str) -> float:
@@ -478,13 +467,6 @@ def build_parser() -> argparse.ArgumentParser:
     bc = bsub.add_parser("check", help="офлайн-проверка корня и конфига")
     bc.add_argument("--json", action="store_true")
     root_arg(bc)
-
-    s = sub.add_parser("serve", help="запустить сервис")
-    s.add_argument("--config", required=True)
-    s.add_argument("--root", default=None, help="корень настроек бэкендов для целей с backend")
-    s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8088)
-    s.add_argument("--log-level", default="info")
     return p
 
 
@@ -520,9 +502,7 @@ def main(argv: list[str] | None = None) -> int:
             return _compare_cmd(a.candidate, a.reference, a)
         if a.cmd == "suites":
             return _suites(a)
-        if a.cmd == "backends":
-            return _backends_list(a) if a.bcmd == "list" else _backends_check(a)
-        return _serve(a)
+        return _backends_list(a) if a.bcmd == "list" else _backends_check(a)
     except (CLIError, ThinkingError, APIError) as e:
         print(f"ошибка: {e}", file=sys.stderr)
         return 1

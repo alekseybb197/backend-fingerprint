@@ -1,17 +1,14 @@
 """Конфиг бэкендов в формате backend-adapter: разбор, маршрутизация, корень настроек, CLI."""
-import asyncio
 import json
 import os
 
-import httpx
 import pytest
 import yaml
 
 from conftest import FAKE_BASE, SMALL_SUITE, collect_sync, fake_http
-from backend_fingerprint import backends, cli, service
+from backend_fingerprint import backends, cli
 from backend_fingerprint.client import ChatClient
 from backend_fingerprint.probes import Suite
-from backend_fingerprint.service import ServiceConfig, create_app
 
 VALID = {
     "backend": [
@@ -330,45 +327,6 @@ def test_cli_stability_through_backend_config(tmp_path, monkeypatch):
     assert capture.calls and all(c == (FAKE_BASE, "alpha") for c in capture.calls)
 
 
-# --- сервис -----------------------------------------------------------------
-
-def test_service_target_by_backend(tmp_path, monkeypatch):
-    lib = tmp_path / "lib"
-    ref = collect_sync("alpha", Suite.model_validate(SMALL_SUITE), label="alpha@bf16", seed=1, trusted=True)
-    ref.save(lib / f"{ref.id}.json")
-    suite_path = _setup_suite(tmp_path)
-    monkeypatch.setenv("ADMIN_TOKEN", "adm")
-    # адрес local совпадает с фейковым провайдером (api_base добавит /v1)
-    write_root(tmp_path, {"backend": [{"name": "local", "base": "http://fake.local"}]})
-    cfg = ServiceConfig.model_validate({
-        "library_dir": str(lib), "reports_dir": str(tmp_path / "reports"),
-        "admin_token_env": "ADMIN_TOKEN",
-        "root": str(tmp_path),
-        "targets": [{"name": "prov", "backend": "local", "model": "alpha", "reference": "alpha@bf16",
-                     "suite": str(suite_path), "interval": "1h", "probe_fraction": 1.0}],
-    })
-
-    async def go():
-        app = create_app(cfg, http_factory=fake_http, start_scheduler=False)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://svc") as c:
-            return await c.post("/api/audits/prov", headers={"Authorization": "Bearer adm"})
-
-    r = asyncio.run(go())
-    assert r.status_code == 200, r.text
-    assert r.json()["verdict"] == "pass"
-
-
-def test_service_target_validation():
-    with pytest.raises(ValueError):
-        ServiceConfig.model_validate({"targets": [{"name": "t", "model": "m", "reference": "r"}]})
-    with pytest.raises(ValueError):
-        ServiceConfig.model_validate({"targets": [{"name": "t", "base_url": "http://x/v1", "backend": "b",
-                                                   "model": "m", "reference": "r"}]})
-    with pytest.raises(ValueError):
-        ServiceConfig.model_validate({"targets": [{"name": "t", "backend": "b", "api_key_env": "K",
-                                                   "model": "m", "reference": "r"}]})
-
-
 # --- библиотека внутри корня настроек --------------------------------------
 
 def test_default_library_dir_follows_root(tmp_path, monkeypatch):
@@ -424,17 +382,3 @@ def test_cli_collect_without_out_goes_to_root_library(tmp_path, capsys, monkeypa
     files = list((root / "fingerprints").glob("*.json"))
     assert len(files) == 1
     assert not (tmp_path / "fingerprints").exists()
-
-
-def test_service_default_library_dir_from_root(tmp_path, monkeypatch):
-    monkeypatch.delenv(backends.ROOT_ENV, raising=False)
-    monkeypatch.delenv("BACKEND_FINGERPRINT_LIBRARY", raising=False)
-    root = write_root(tmp_path)
-    cfg = ServiceConfig.model_validate({"root": str(root), "reports_dir": str(tmp_path / "reports")})
-    state = service.ServiceState(cfg)
-    assert state.library_dir == str((root / "fingerprints").resolve())
-    assert state.library.items == {}
-
-    explicit = tmp_path / "explicit"
-    cfg2 = ServiceConfig.model_validate({"root": str(root), "library_dir": str(explicit)})
-    assert service.ServiceState(cfg2).library_dir == str(explicit)

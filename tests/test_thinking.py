@@ -13,7 +13,6 @@ from backend_fingerprint.catalog import ScanDefaults
 from backend_fingerprint.client import APIError, ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import compare
-from backend_fingerprint.service import ServiceConfig, ServiceState, TargetConfig
 from backend_fingerprint.thinking import ThinkingError
 from conftest import FAKE_BASE
 
@@ -123,15 +122,3 @@ def test_client_is_not_mutated_between_runs(suite):
 
 def test_yaml_off_without_quotes_is_accepted():
     assert ScanDefaults.model_validate(yaml.safe_load("thinking: off")).thinking == "off"
-
-
-def test_audit_inherits_mode_from_reference(suite, tmp_path):
-    ref = run(suite, server("chat_template_kwargs")[0])
-    ref.trusted = True
-    ref.save(tmp_path / "lib" / f"{ref.id}.json")
-    suite_path = tmp_path / "s.yaml"
-    suite_path.write_text(yaml.safe_dump(suite.model_dump(exclude_none=True)))
-    cfg = ServiceConfig(library_dir=str(tmp_path / "lib"), reports_dir=str(tmp_path / "r"), targets=[TargetConfig(
-        name="x", base_url=FAKE_BASE, model="t", reference=ref.id, suite=str(suite_path), probe_fraction=1.0)])
-    http = lambda: httpx.AsyncClient(transport=httpx.MockTransport(server("enable_thinking")[0]))  # noqa: E731
-    assert asyncio.run(ServiceState(cfg, http_factory=http).run_audit("x")).verdict == "pass"

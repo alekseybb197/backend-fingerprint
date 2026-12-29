@@ -28,6 +28,16 @@
   `insufficient_quota`; опции `--rpm`/`--rate-limit-wait`, поля `rpm`/`rate_limit_wait_s`
   в `models.yaml` и конфиге сервиса; при 429 счётчик `collection.rate_limited` и заметка.
 - Тесты `tests/test_rate_limit.py`.
+- Удалён режим `serve` (HTTP-сервис с планировщиком, Prometheus-метриками, REST API отчётов и
+  прокси-режимом): удалены `backend_fingerprint/service.py`, команда `serve` из CLI,
+  `tests/test_service.py`, `config.example.yaml`, `deploy/alerts.yaml`, корневой `Dockerfile`;
+  из `requirements-runtime.txt`/`requirements.txt` и `venv` убраны `fastapi`, `starlette`, `uvicorn`,
+  `prometheus_client` и их зависимости (`click`, `opentelemetry-api`, `annotated-doc`); spec
+  PyInstaller больше не тащит `uvicorn`/`service`; фейковый провайдер в тестах переведён на
+  `httpx.MockTransport` без FastAPI. Регулярные аудиты — через `scan`/`compare` по cron/CI
+  (раздел 9 `docs/guide.md`), обоснование — `docs/adr/0005-remove-serve.md`. Обновлены README,
+  `docs/guide.md`, `CLAUDE.md`; сервисные тесты удалены из `tests/test_regressions.py`,
+  `tests/test_review_corrections.py`, `tests/test_backends.py`, `tests/test_thinking.py`.
 
 ## 0.5.0 — 2026-12-28
 
