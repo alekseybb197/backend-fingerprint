@@ -64,6 +64,12 @@ def choice_text(choice: dict[str, Any]) -> str:
     return msg.get("content") or ""
 
 
+def reasoning_text(part: dict[str, Any]) -> str:
+    """Рассуждение из message/delta. vLLM переименовал reasoning_content в reasoning;
+    шлюзы встречаются с любым из имён и с обоими сразу, поэтому берётся первое непустое."""
+    return part.get("reasoning") or part.get("reasoning_content") or ""
+
+
 @dataclass
 class StreamResult:
     text: str
@@ -199,8 +205,7 @@ class ChatClient:
                         completion_tokens = int(usage["completion_tokens"])
                     for ch in obj.get("choices") or []:
                         delta = ch.get("delta") or {}
-                        # reasoning_content — у моделей с рассуждениями (DeepSeek-R1, Qwen3 и т.п.)
-                        piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                        piece = reasoning_text(delta) + (delta.get("content") or "")
                         if piece:
                             if ttft is None:
                                 ttft = time.perf_counter() - t0

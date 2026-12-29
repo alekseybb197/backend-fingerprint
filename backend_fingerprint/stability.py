@@ -4,7 +4,7 @@ from statistics import mean
 
 import numpy as np
 
-from backend_fingerprint.compare import fingerprint_distance
+from backend_fingerprint.compare import Thresholds, fingerprint_distance
 from backend_fingerprint.fingerprint import Fingerprint
 
 
@@ -16,7 +16,9 @@ def _signature(fp: Fingerprint) -> dict[str, str]:
 
 
 def _complete(fp: Fingerprint, signature: dict[str, str]) -> bool:
-    return all(sum(key.startswith(f"{kind}:") for key in signature) >= count
+    # Состав проб у пары обязан совпасть (см. summarize), поэтому здесь достаточно покрытия.
+    share = Thresholds().min_probe_coverage
+    return all(sum(key.startswith(f"{kind}:") for key in signature) >= count * share
                for kind, count in fp.planned_probes.items() if kind in {"tok", "lp", "smp", "beh"})
 
 

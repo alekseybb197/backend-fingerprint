@@ -11,6 +11,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 SCHEMA_VERSION = 2
+# Отметка в collection: сборщик сам отделил потерянные ответы от пустых по решению модели.
+BLANK_POLICY = "finish_reason"
 SUPPORTED_SCHEMA_VERSIONS = {1, 2}
 log = logging.getLogger(__name__)
 
@@ -59,6 +61,22 @@ class Fingerprint(BaseModel):
     # В отличие от errors, не означают потерю запланированных данных.
     notices: list[str] = Field(default_factory=list)
 
+    def drop_blank_texts(self) -> int:
+        """Убирает пустые ответы из старых снимков: finish_reason там не сохранён,
+        поэтому отличить потерю от осмысленно пустого ответа нельзя."""
+        if self.collection.get("blank_policy") == BLANK_POLICY:
+            return 0
+        dropped = 0
+        for section in (self.samples, self.behavior):
+            for pid in list(section):
+                kept = [t for t in section[pid] if t.strip()]
+                dropped += len(section[pid]) - len(kept)
+                if kept:
+                    section[pid] = kept
+                else:
+                    del section[pid]
+        return dropped
+
     def save(self, path: str | Path) -> Path:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -74,6 +92,8 @@ class Fingerprint(BaseModel):
             raise ValueError(
                 f"{path}: schema_version {fp.schema_version}, поддерживаются {sorted(SUPPORTED_SCHEMA_VERSIONS)}"
             )
+        if dropped := fp.drop_blank_texts():
+            fp.notices.append(f"при загрузке отброшено пустых ответов: {dropped}")
         return fp
 
 

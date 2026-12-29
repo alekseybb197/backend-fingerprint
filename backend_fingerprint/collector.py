@@ -7,10 +7,11 @@ import json
 import logging
 import random
 import secrets
+from collections import Counter
 from typing import Any
 
-from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
-from backend_fingerprint.fingerprint import Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
+from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, reasoning_text, sanitize_url
+from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite
 
 log = logging.getLogger(__name__)
@@ -89,6 +90,31 @@ async def collect(
         collection={"concurrency": max(1, concurrency)},
     )
     raw_tok: dict[str, int] = {}
+    # Пустой ответ бывает двух видов. finish_reason=stop без рассуждения — модель сама
+    # завершила ответ, это наблюдение. Всё остальное (length, рассуждение без ответа,
+    # неизвестная причина) — потеря данных, и в выборку она не попадает.
+    fp.collection["blank_policy"] = BLANK_POLICY
+    lp_empty: Counter[str] = Counter()
+    reasoning_seen = 0
+    totals: Counter[str] = Counter()
+    blanks: dict[str, Counter[str]] = {}
+
+    def keep_texts(kind: str, pid: str, choices: list[dict[str, Any]]) -> list[str]:
+        nonlocal reasoning_seen
+        key, kept = f"{kind}:{pid}", []
+        for ch in choices:
+            totals[key] += 1
+            text = choice_text(ch)
+            thought = bool(reasoning_text(ch.get("message") or {}))
+            reasoning_seen += thought
+            if text.strip() or (ch.get("finish_reason") == "stop" and not thought):
+                kept.append(text)
+                continue
+            reason = f"finish_reason={ch.get('finish_reason')}"
+            if thought:
+                reason += ", есть рассуждение"
+            blanks.setdefault(key, Counter())[reason] += 1
+        return kept
 
     def err(msg: str) -> None:
         if len(fp.errors) < MAX_ERRORS_KEPT:
@@ -211,14 +237,19 @@ async def collect(
             if parsed:
                 fp.logprobs.setdefault(pid, []).append(parsed)
             else:
-                err(f"lp:{pid}: пустые logprobs")
+                lp_empty[pid] += 1
         elif kind == "smp":
             if not res.choices:
                 err(f"smp:{pid}: пустой список choices")
                 return
-            fp.samples.setdefault(pid, []).extend(choice_text(c) for c in res.choices)
+            if texts := keep_texts(kind, pid, res.choices):
+                fp.samples.setdefault(pid, []).extend(texts)
         elif kind == "beh":
-            fp.behavior.setdefault(pid, []).append(res.text)
+            if not res.choices:
+                err(f"beh:{pid}: пустой список choices")
+                return
+            if texts := keep_texts(kind, pid, res.choices[:1]):
+                fp.behavior.setdefault(pid, []).extend(texts)
         elif (probe := diagnostic_probes.get((kind, pid))) is not None:
             if not res.choices:
                 err(f"{kind}:{pid}: пустой список choices")
@@ -238,6 +269,30 @@ async def collect(
             fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append(text)
 
     await asyncio.gather(*(run(j) for j in jobs))
+
+    # llama.cpp не отдаёт logprobs, если первый токен — неполный символ UTF-8 (эмодзи).
+    # При temperature=0 это повторяется всегда: свойство endpoint, а не сбой сбора.
+    # max_tokens поднимать нельзя: первой в списке окажется уже другая позиция.
+    # Массовую потерю по-прежнему ловит порог покрытия.
+    for pid, n in sorted(lp_empty.items()):
+        if pid in fp.logprobs:
+            err(f"lp:{pid}: пустые logprobs в части повторов ({n})")
+        else:
+            fp.notices.append(f"lp:{pid}: endpoint не вернул logprobs ни в одном повторе ({n}), проба исключена")
+    if totals:
+        fp.collection["reasoning_share"] = round(reasoning_seen / sum(totals.values()), 4)
+
+    for key, reasons in sorted(blanks.items()):
+        lost = sum(reasons.values())
+        why = "; ".join(f"{r} ×{n}" for r, n in reasons.most_common())
+        msg = f"{key}: пустых ответов {lost}/{totals[key]} ({why})"
+        if lost == totals[key]:
+            err(msg)
+        else:
+            fp.notices.append(msg)
+    if any(sum(r.values()) == totals[k] for k, r in blanks.items()):
+        fp.notices.append("ответы без текста: вероятно, модель рассуждает и не укладывается в max_tokens — "
+                          "отключите рассуждения через --extra-body или увеличьте max_tokens в наборе проб")
 
     if fp.tokenizer_baseline is not None:
         fp.tokenizer_deltas = {k: v - fp.tokenizer_baseline for k, v in sorted(raw_tok.items())}
