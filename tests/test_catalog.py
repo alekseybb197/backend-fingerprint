@@ -1,6 +1,7 @@
 """Пакетный сбор (scan), выбор эталона, матрица и команды library."""
 import asyncio
 import json
+import sqlite3
 
 import pytest
 import yaml
@@ -10,6 +11,7 @@ from backend_fingerprint import cli
 from backend_fingerprint.catalog import distance_matrix, load_scan_config, scan
 from backend_fingerprint.fingerprint import Library
 from backend_fingerprint.probes import DEFAULT_SUITE_PATH, resolve_suite_path
+from backend_fingerprint.storage import database_path
 
 
 @pytest.fixture
@@ -51,6 +53,11 @@ def test_scan_collects_matches_and_compares(scan_env):
     # сбой одной модели не срывает остальные
     assert by["broken/x"].error and "MISSING_KEY_FOR_TEST" in by["broken/x"].error
     assert len(library) == 4 and len(list((tmp_path / "lib").glob("*.json"))) == 4
+    with sqlite3.connect(database_path(tmp_path / "lib")) as db:
+        statuses = dict(db.execute("SELECT status, count(*) FROM runs GROUP BY status"))
+        assert statuses == {"complete": 4, "failed": 1}
+        assert db.execute("SELECT count(DISTINCT provider_id) FROM runs").fetchone()[0] == 3
+        assert db.execute("SELECT count(*) FROM runs WHERE file_path IS NOT NULL").fetchone()[0] == 4
 
     # первый доверенный снимок метки: сравнивать не с чем, а не FAIL против чужого эталона
     assert by["alpha@bf16"].report is None and "первый" in by["alpha@bf16"].reference_note

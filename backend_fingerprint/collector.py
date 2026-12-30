@@ -137,6 +137,7 @@ async def collect(
     rng: random.Random | None = None,
     thinking: ThinkingMode = "as-is",
     recheck: bool = True,
+    run_id: str | None = None,
 ) -> Fingerprint:
     """Снимает отпечаток. Если ответы испорчены, а запросы шли параллельно, снимок повторяется
     с concurrency=1 (recheck=False отключает повтор); оба результата остаются в collection.integrity."""
@@ -166,7 +167,7 @@ async def collect(
     probe_hashes, context_hash = bind_request_context(
         suite.probe_hashes(), user_extra, mode=thinking)
     fp = Fingerprint(
-        id=new_fingerprint_id(label),
+        id=run_id or new_fingerprint_id(label),
         label=label,
         trusted=trusted,
         created_at=utcnow(),
@@ -429,7 +430,7 @@ async def collect(
                 again = None
                 try:
                     again = await collect(original_client, suite, label=label, trusted=trusted, concurrency=1,
-                                          rng=rng, thinking=original_thinking)
+                                          rng=rng, thinking=original_thinking, run_id=run_id)
                 except (APIError, ThinkingError) as e:
                     fp.notices.append(f"повторить снимок с concurrency=1 не удалось: {e}")
                 if again is not None:

@@ -25,8 +25,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from backend_fingerprint.client import ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import RELATION_TEXT, Report, Thresholds, compare, fingerprint_distance, identify
-from backend_fingerprint.fingerprint import Fingerprint, Library
+from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
 from backend_fingerprint.probes import load_suite
+from backend_fingerprint.storage import ObservationStore, StorageError, database_path
 from backend_fingerprint.thinking import ThinkingMode
 
 log = logging.getLogger(__name__)
@@ -117,7 +118,8 @@ HttpFactory = Callable[[], httpx.AsyncClient]
 Progress = Callable[[str], None]
 
 
-async def _collect_one(cfg: ScanConfig, spec: ModelSpec, *, http_factory: HttpFactory | None) -> Fingerprint:
+async def _collect_one(cfg: ScanConfig, spec: ModelSpec, *, http_factory: HttpFactory | None,
+                       run_id: str | None = None) -> Fingerprint:
     ep = cfg.endpoints[spec.endpoint]
     api_key = None
     if ep.api_key_env:
@@ -133,7 +135,7 @@ async def _collect_one(cfg: ScanConfig, spec: ModelSpec, *, http_factory: HttpFa
                           rpm=ep.rpm, rate_limit_wait_s=ep.rate_limit_wait_s) as client:
         return await collect(client, suite, label=spec.label, trusted=spec.trusted,
                              concurrency=spec.concurrency or cfg.defaults.concurrency, rng=rng,
-                             thinking=spec.thinking or cfg.defaults.thinking)
+                             thinking=spec.thinking or cfg.defaults.thinking, run_id=run_id)
 
 
 async def scan(
@@ -152,6 +154,7 @@ async def scan(
     """Снимает отпечатки выбранных моделей, сохраняет в библиотеку и сопоставляет с ней."""
     lib_dir = Path(library_dir)
     lib_dir.mkdir(parents=True, exist_ok=True)
+    db_path = database_path(lib_dir)
     library = Library.load_dir(lib_dir)
     say = progress or (lambda _msg: None)
 
@@ -175,14 +178,28 @@ async def scan(
             return
         async with sem:
             say(f"→ {item.spec.label}: сбор ({item.spec.model} @ {item.spec.endpoint})")
+            run_id = new_fingerprint_id(item.spec.label)
             try:
-                fp = await _collect_one(cfg, item.spec, http_factory=http_factory)
+                with ObservationStore(db_path) as store:
+                    store.start_run(run_id, provider=item.spec.endpoint,
+                                    base_url=cfg.endpoints[item.spec.endpoint].base_url,
+                                    model=item.spec.model, requested_model=item.spec.model,
+                                    label=item.spec.label, trusted=item.spec.trusted)
+                    try:
+                        fp = await _collect_one(cfg, item.spec, http_factory=http_factory, run_id=run_id)
+                        item.path = fp.save(lib_dir / f"{fp.id}.json")
+                        store.complete_run(run_id, fp, item.path)
+                    except BaseException as e:
+                        try:
+                            store.fail_run(run_id, e)
+                        except StorageError:
+                            pass
+                        raise
             except Exception as e:  # одна модель не должна срывать весь прогон
                 item.error = f"{type(e).__name__}: {e}"
                 say(f"✗ {item.spec.label}: {item.error}")
                 return
             item.fingerprint = fp
-            item.path = fp.save(lib_dir / f"{fp.id}.json")
             say(f"✓ {item.spec.label}: {item.path.name} (ошибок сбора: {len(fp.errors)})")
 
     await asyncio.gather(*(run(i) for i in items))
