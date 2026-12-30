@@ -8,10 +8,11 @@ import random
 import httpx
 import pytest
 
-from backend_fingerprint.client import ChatClient
+from backend_fingerprint.client import APIError, ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import check_mmd, compare, fingerprint_distance, Thresholds
 from backend_fingerprint.fingerprint import Fingerprint
+from backend_fingerprint.probes import Suite
 from backend_fingerprint.stability import summarize
 from conftest import FAKE_BASE, collect_sync
 
@@ -117,3 +118,148 @@ def test_reasoning_mode_mismatch_is_explained(suite):
     ref = collect_patched(suite)
     ref.trusted = True
     assert any("режим рассуждений" in w for w in compare(collect_thinking(suite), ref).warnings)
+
+
+def test_unexpected_response_shape_preserves_structure_and_usage_not_text():
+    payload = {
+        "id": "resp_test",
+        "object": "response",
+        "model": "gpt-test",
+        "system_fingerprint": "fp_test",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "PRIVATE-GENERATED-TEXT"}],
+        }],
+        "usage": {
+            "input_tokens": 40,
+            "output_tokens": 7,
+            "prompt_tokens": 41,
+            "completion_tokens": 7,
+            "total_tokens": 48,
+        },
+    }
+
+    async def go() -> APIError:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json=payload)))
+        async with ChatClient(FAKE_BASE, "gpt-test", http=http, own_http=True, max_retries=0) as client:
+            with pytest.raises(APIError) as caught:
+                await client.chat([{"role": "user", "content": "PRIVATE-PROMPT"}], max_tokens=1)
+            return caught.value
+
+    error = asyncio.run(go())
+    assert error.message == "unexpected response shape (no choices)"
+    info = error.response_info
+    assert info["status"] == 200 and info["body_bytes"] > 0
+    assert info["object"] == "response" and info["model"] == "gpt-test"
+    assert info["usage"] == {"prompt_tokens": 41, "completion_tokens": 7, "total_tokens": 48}
+    shape = info["shape"]
+    assert shape["output"]["type"] == "array" and shape["output"]["length"] == 1
+    assert shape["output"]["item"]["content"]["item"]["text"] == "str"
+    assert shape["usage"]["prompt_tokens"] == "int"
+    saved = json.dumps(info, ensure_ascii=False)
+    assert "PRIVATE-GENERATED-TEXT" not in saved and "PRIVATE-PROMPT" not in saved
+    assert "input_tokens" in shape["usage"]  # виден и родной формат Responses API
+
+
+def test_invalid_json_preserves_only_short_body_excerpt():
+    body = "<html>upstream failed</html>" + "x" * 400
+
+    async def go() -> APIError:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, text=body, headers={"content-type": "text/html"})))
+        async with ChatClient(FAKE_BASE, "t", http=http, own_http=True, max_retries=0) as client:
+            with pytest.raises(APIError) as caught:
+                await client.chat([{"role": "user", "content": "test"}])
+            return caught.value
+
+    error = asyncio.run(go())
+    assert error.message == "invalid JSON in response"
+    info = error.response_info
+    assert info["content_type"] == "text/html" and info["body_bytes"] == len(body)
+    assert info["body_excerpt"].startswith("<html>upstream failed</html>")
+    assert len(info["body_excerpt"]) == 301 and info["body_excerpt"].endswith("…")
+    assert "shape" not in info
+
+
+def test_response_diagnostics_are_bound_to_probe_and_survive_save_load(tmp_path):
+    payload = {
+        "object": "response",
+        "model": "gpt-test",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "PRIVATE-OUTPUT"}]}],
+        "usage": {"prompt_tokens": 17, "completion_tokens": 1, "total_tokens": 18},
+    }
+    small = Suite.model_validate({
+        "name": "shape",
+        "tokenizer": {"probes": [{"id": "cjk", "text": "PRIVATE-TOKENIZER-PROMPT"}]},
+        "template": {"probes": [{
+            "id": "tool",
+            "messages": [{"role": "user", "content": "PRIVATE-TEMPLATE-PROMPT"}],
+            "tools": [{"type": "function", "function": {"name": "f", "description": "PRIVATE-TOOL"}}],
+        }]},
+    })
+
+    async def go() -> Fingerprint:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json=payload)))
+        async with ChatClient(FAKE_BASE, "gpt-test", http=http, own_http=True, max_retries=0,
+                              extra_body={"authorization": "PRIVATE-EXTRA-BODY"}) as client:
+            return await collect(client, small, label="shape", rng=random.Random(0))
+
+    fp = asyncio.run(go())
+    rows = fp.collection["response_diagnostics"]
+    by_probe = {row["probe"]: row for row in rows}
+    assert set(by_probe) == {"base:baseline", "tok:cjk", "tpl:tool"}
+    for probe, row in by_probe.items():
+        assert row["error"] == "unexpected response shape (no choices)"
+        assert row["request"]["max_tokens"] == 1 and row["request"]["temperature"] == 0
+        assert not {"messages", "tools", "extra_body"} & row["request"].keys()
+        assert row["response"]["object"] == "response"
+        assert row["response"]["usage"]["prompt_tokens"] == 17, probe
+    assert by_probe["tpl:tool"]["request"]["tools_count"] == 1
+
+    path = fp.save(tmp_path / "shape.json")
+    raw = path.read_text(encoding="utf-8")
+    for private in ("PRIVATE-OUTPUT", "PRIVATE-TOKENIZER-PROMPT", "PRIVATE-TEMPLATE-PROMPT",
+                    "PRIVATE-TOOL", "PRIVATE-EXTRA-BODY"):
+        assert private not in raw
+    assert Fingerprint.load(path).collection["response_diagnostics"] == rows
+
+
+def test_logprob_capability_error_keeps_request_and_response_diagnostics():
+    small = Suite.model_validate({
+        "name": "shape-lp",
+        "logprobs": {"top_k": 7, "probes": [{"id": "first", "prompt": "PRIVATE-LP-PROMPT"}]},
+    })
+
+    async def go() -> Fingerprint:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"object": "response", "usage": {"prompt_tokens": 9}})))
+        async with ChatClient(FAKE_BASE, "t", http=http, own_http=True, max_retries=0) as client:
+            return await collect(client, small, label="shape-lp", rng=random.Random(0))
+
+    fp = asyncio.run(go())
+    row, = fp.collection["response_diagnostics"]
+    assert row["probe"] == "lp:first"
+    assert row["request"] == {"max_tokens": 1, "temperature": 0, "logprobs": True, "top_logprobs": 7}
+    assert row["response"]["usage"] == {"prompt_tokens": 9}
+    assert "PRIVATE-LP-PROMPT" not in json.dumps(fp.model_dump(), ensure_ascii=False)
+
+
+def test_response_diagnostics_are_bounded(monkeypatch):
+    monkeypatch.setattr("backend_fingerprint.collector.MAX_RESPONSE_DIAGNOSTICS", 2)
+    small = Suite.model_validate({
+        "name": "shape-limit",
+        "tokenizer": {"probes": [{"id": f"p{i}", "text": f"probe {i}"} for i in range(3)]},
+    })
+
+    async def go() -> Fingerprint:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"object": "response"})))
+        async with ChatClient(FAKE_BASE, "t", http=http, own_http=True, max_retries=0) as client:
+            return await collect(client, small, label="shape-limit", rng=random.Random(0))
+
+    fp = asyncio.run(go())
+    assert len(fp.collection["response_diagnostics"]) == 2
+    assert len(fp.errors) == 4  # ограничение диагностики не скрывает общее число ошибок

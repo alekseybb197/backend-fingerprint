@@ -19,6 +19,13 @@ PROBES = ("base", "whitespace", "sys", "sys_empty", "dialog", "two_users", "late
 SERVER_DEPENDENT = frozenset({"tool"})
 MIN_FEATURES = 2     # у снимков без секции template известны только base и whitespace
 MIN_WRAPPED = 5      # столько совпавших признаков нужно, чтобы объяснить другой base скрытым промптом
+MIN_NAME_ACCURACY = 0.75  # слабое сходство не должно превращаться в предупреждение о подмене
+
+# Веса нужны только для ранжирования приблизительных совпадений. Это эвристическая
+# точность, а не вероятность: base и whitespace подтверждены живыми снимками и лучше
+# различают шаблоны; роли и сериализация инструментов сильнее зависят от сервера.
+FEATURE_WEIGHTS = {"base": 4, "whitespace": 4, "late_sys": 1, "developer": 1, "tool": 1}
+DEFAULT_FEATURE_WEIGHT = 2
 
 # Абсолютное число токенов для base и разница с ним для остальных проб. None — заранее не известно.
 # Рассчитано по файлам Jinja (scripts/template_table.py). base и whitespace подтверждены снимками
@@ -86,18 +93,26 @@ def features(fp: Fingerprint) -> dict[str, int | str]:
 
 
 def rank_templates(fp: Fingerprint) -> list[dict[str, Any]]:
-    """Сравнивает снимок с таблицей открытых шаблонов, лучшие — первыми."""
+    """Сравнивает снимок с таблицей открытых шаблонов, лучшие — первыми.
+
+    Точные совпадения по-прежнему важнее приблизительных. Внутри группы different
+    лучший кандидат выбирается по взвешенной точности, чтобы одна серверная
+    особенность не скрывала наиболее подходящий шаблон.
+    """
     seen = features(fp)
     rows = []
     for (name, mode), expected in TABLE.items():
-        matched, mismatches = 0, []
+        matched, matched_weight, total_weight, mismatches = 0, 0, 0, []
         for probe, want in zip(PROBES, expected):
             got = seen.get(probe)
             # Отказ там, где шаблон сообщения принимает, — проверка шлюза или движка, а не признак шаблона.
             if got is None or want is None or (got == ERROR and want != ERROR):
                 continue
+            weight = FEATURE_WEIGHTS.get(probe, DEFAULT_FEATURE_WEIGHT)
+            total_weight += weight
             if got == want:
                 matched += 1
+                matched_weight += weight
             else:
                 mismatches.append({"probe": probe, "candidate": got, "reference": want})
         total = matched + len(mismatches)
@@ -108,29 +123,48 @@ def rank_templates(fp: Fingerprint) -> list[dict[str, Any]]:
             status = "same"
         elif wrong == {"base"} and matched >= MIN_WRAPPED and extra > 0:
             status = "wrapped"
-        rows.append({"template": name, "mode": mode, "matched": matched, "total": total, "status": status,
+        rows.append({"template": name, "mode": mode, "matched": matched, "total": total,
+                     "accuracy": matched_weight / total_weight if total_weight else 0.0, "status": status,
                      "extra_tokens": extra if status == "wrapped" else 0, "mismatches": mismatches})
     order = {"same": 0, "wrapped": 1, "different": 2}
-    return sorted((r for r in rows if r["total"]),
-                  key=lambda r: (order[r["status"]], -r["matched"], len(r["mismatches"]), r["template"]))
+    return sorted(
+        (r for r in rows if r["total"]),
+        key=lambda r: (
+            order[r["status"]],
+            -r["accuracy"] if r["status"] == "different" else -r["matched"],
+            -r["matched"], len(r["mismatches"]), r["template"],
+        ),
+    )
+
+
+def _best_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    first = rows[0]
+    if first["status"] == "different":
+        # Среди приблизительных кандидатов оставляем равных по взвешенной точности.
+        return [r for r in rows if r["status"] == "different" and r["accuracy"] == first["accuracy"]]
+    # Чем меньше проб, тем больше шаблонов подходит: оставляем совпавшие не хуже лучшего.
+    return [r for r in rows if r["status"] == first["status"] and r["matched"] == first["matched"]]
 
 
 def template_names(fp: Fingerprint) -> list[str]:
-    """Шаблоны, неотличимые от наблюдаемого. Пусто — в таблице такого нет."""
-    rows = rank_templates(fp)
-    best = [r for r in rows if r["status"] == rows[0]["status"] != "different"] if rows else []
-    # Чем меньше проб, тем больше шаблонов подходит: оставляем совпавшие не хуже лучшего.
-    return list(dict.fromkeys(r["template"] for r in best if r["matched"] == best[0]["matched"]))
+    """Точно совместимые шаблоны либо ближайшие по взвешенной точности."""
+    return list(dict.fromkeys(r["template"] for r in _best_rows(rank_templates(fp))))
 
 
 def describe(fp: Fingerprint) -> str | None:
     rows = rank_templates(fp)
-    names = template_names(fp)
-    if not names:
+    best_rows = _best_rows(rows)
+    if not best_rows:
         return None
-    best = rows[0]
-    text = f"{' или '.join(names)}, {best['matched']} из {best['total']} признаков"
-    if len(names) == 1 and best["mode"]:
+    best = best_rows[0]
+    names = list(dict.fromkeys(r["template"] for r in best_rows))
+    text = (f"{' или '.join(names)}, {best['matched']} из {best['total']} признаков, "
+            f"точность {best['accuracy']:.0%}")
+    if best["status"] == "different":
+        text += ", приблизительное совпадение"
+    if len(best_rows) == 1 and best["mode"]:
         text += f", {MODES[best['mode']]}"
     if best["status"] == "wrapped":
         text += f"; лишних токенов {best['extra_tokens']}: похоже на скрытый системный промпт"
@@ -146,12 +180,14 @@ def claimed_template(model: str) -> str | None:
 
 
 def name_mismatch(fp: Fingerprint) -> str | None:
-    """Имя модели обещает один шаблон, а наблюдается ровно другой из таблицы."""
+    """Имя модели обещает один шаблон, а с достаточной точностью наблюдается другой."""
+    rows = rank_templates(fp)
     claimed, names = claimed_template(fp.endpoint.model), template_names(fp)
-    if claimed is None or not names or claimed in names:
+    if claimed is None or not names or claimed in names or rows[0]["accuracy"] < MIN_NAME_ACCURACY:
         return None
-    closest = min((r for r in rank_templates(fp) if r["template"] == claimed), key=lambda r: len(r["mismatches"]))
+    closest = min((r for r in rows if r["template"] == claimed), key=lambda r: len(r["mismatches"]))
     if len({m["probe"] for m in closest["mismatches"]} - SERVER_DEPENDENT) < 2:
         return None  # одно расхождение объясняется настройкой сервера
     diffs = ", ".join(f"{m['probe']} {m['candidate']} вместо {m['reference']}" for m in closest["mismatches"][:4])
-    return f"модель названа {fp.endpoint.model}, а шаблон чата — {' или '.join(names)} ({diffs})"
+    return (f"модель названа {fp.endpoint.model}, а шаблон чата — {' или '.join(names)} "
+            f"(точность {rows[0]['accuracy']:.0%}; {diffs})")

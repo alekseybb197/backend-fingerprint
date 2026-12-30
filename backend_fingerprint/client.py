@@ -25,13 +25,15 @@ RETRY_STATUSES = {408, 409, 429, 500, 502, 503, 504}
 
 class APIError(RuntimeError):
     def __init__(self, status: int | None, message: str, *, retry_after: float | None = None,
-                 quota: bool = False, transport: bool = False):
+                 quota: bool = False, transport: bool = False, response_info: dict[str, Any] | None = None):
         super().__init__(f"HTTP {status}: {message}" if status else message)
         self.status = status
         self.message = message
         self.retry_after = retry_after
         self.quota = quota          # исчерпан баланс или квота: ждать бесполезно
         self.transport = transport
+        # Структура неожиданного ответа, без значений сгенерированного содержимого.
+        self.response_info = response_info
 
 
 def _http_error(r: httpx.Response) -> APIError:
@@ -53,6 +55,48 @@ def sanitize_url(url: str) -> str:
 def _short(text: str, limit: int = 300) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _json_shape(value: Any, depth: int = 0) -> Any:
+    """Структура JSON без скалярных значений: ключи, типы, длины массивов."""
+    if isinstance(value, dict):
+        if depth >= 5:
+            return "object"
+        return {str(k): _json_shape(value[k], depth + 1) for k in sorted(value, key=str)[:50]}
+    if isinstance(value, list):
+        out = {"type": "array", "length": len(value)}
+        if value and depth < 5:
+            out["item"] = _json_shape(value[0], depth + 1)
+        return out
+    return type(value).__name__
+
+
+def _response_info(r: httpx.Response, data: Any = None, *, parsed: bool) -> dict[str, Any]:
+    """Диагностика неожиданного ответа; сгенерированный текст не сохраняется."""
+    info: dict[str, Any] = {"status": r.status_code, "content_type": r.headers.get("content-type", ""),
+                            "body_bytes": len(r.content)}
+    if not parsed:
+        # Для не-JSON нужен небольшой фрагмент: иначе HTML-страницу шлюза не отличить от пустого ответа.
+        info["body_excerpt"] = _short(r.text)
+        return info
+    info["shape"] = _json_shape(data)
+    if not isinstance(data, dict):
+        return info
+    for key in ("id", "object", "model", "system_fingerprint", "created"):
+        value = data.get(key)
+        if isinstance(value, (str, int, float, bool)):
+            info[key] = _short(str(value), 160) if isinstance(value, str) else value
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        info["usage"] = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                         if isinstance(usage.get(k), int)}
+    error = data.get("error")
+    if isinstance(error, str):
+        info["error"] = _short(error)
+    elif isinstance(error, dict):
+        info["error"] = {k: _short(str(error[k])) for k in ("type", "code", "message")
+                         if isinstance(error.get(k), (str, int, float))}
+    return info
 
 
 @dataclass
@@ -196,9 +240,11 @@ class ChatClient:
         try:
             data = r.json()
         except ValueError:
-            raise APIError(r.status_code, "invalid JSON in response") from None
+            raise APIError(r.status_code, "invalid JSON in response",
+                           response_info=_response_info(r, parsed=False)) from None
         if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
-            raise APIError(r.status_code, "unexpected response shape (no choices)")
+            raise APIError(r.status_code, "unexpected response shape (no choices)",
+                           response_info=_response_info(r, data, parsed=True))
         return ChatResult(data, dt)
 
     async def chat_stream(self, messages: list[dict[str, Any]], **params: Any) -> StreamResult:

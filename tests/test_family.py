@@ -9,7 +9,7 @@ import pytest
 from backend_fingerprint import cli, stats
 from backend_fingerprint.collector import bind_request_context
 from backend_fingerprint.compare import compare, render_report
-from backend_fingerprint.family import PROBES, TABLE, classify, family_name, rank_families, same_family
+from backend_fingerprint.family import PROBES, TABLE, classify, describe_family, family_name, rank_families, same_family
 from backend_fingerprint.fingerprint import EndpointInfo, Fingerprint
 from backend_fingerprint.probes import load_suite
 from conftest import collect_sync
@@ -26,7 +26,32 @@ def snapshot(family: str, *, mode: str = "off", fid: str = "x", **changes) -> Fi
 
 @pytest.mark.parametrize("family", TABLE)
 def test_each_tokenizer_is_recognised(family):
-    assert family_name(snapshot(family)) == family
+    fp = snapshot(family)
+    assert family_name(fp) == family
+    best = rank_families(fp)[0]
+    assert best["accuracy"] == 1.0 and best["mismatches"] == []
+    assert "точность 100%" in describe_family(fp)
+
+
+def test_weighted_accuracy_describes_server_difference_without_softening_status():
+    # Наблюдение pvapi: токенизатор Qwen3.5+, но whitespace соответствует другому шаблону.
+    fp = snapshot("Qwen3.5+", whitespace=10)
+    best = rank_families(fp)[0]
+    assert family_name(fp) == "Qwen3.5+" and best["status"] == "same"
+    assert best["accuracy"] == pytest.approx(80 / 82)
+    assert best["mismatches"] == [{"probe": "whitespace", "candidate": 10, "reference": 6}]
+    assert "13 из 14 проб, точность 98%" in describe_family(fp)
+
+
+def test_weighted_ranking_breaks_raw_match_tie():
+    # Четыре высокоинформативных признака изменены: по числу совпадений Llama и GPT-4 равны.
+    fp = snapshot("Llama 3.x", cjk=23, diacritics=24, emoji_zwj=35, rare_english=20)
+    rows = rank_families(fp)
+    assert rows[0]["family"] == "Llama 3.x" and rows[1]["family"] == "GPT-4 (cl100k)"
+    assert rows[0]["matched"] == rows[1]["matched"] == 10
+    assert rows[0]["accuracy"] == pytest.approx(52 / 82)
+    assert rows[1]["accuracy"] == pytest.approx(51 / 82)
+    assert family_name(fp) is None and "приблизительное совпадение" in describe_family(fp)
 
 
 def test_table_rows_are_separated():
@@ -50,6 +75,7 @@ def test_different_family_and_few_probes():
     assert compare(a, b).relation == "different_family"
     a.tokenizer_deltas = {k: a.tokenizer_deltas[k] for k in PROBES[:7]}
     assert same_family(a, b)[0] == "unknown" and family_name(a) is None
+    assert "недостаточно проб" in describe_family(a)
 
 
 def test_foreign_suite_is_not_matched_against_table(suite):
@@ -86,5 +112,6 @@ def test_family_command(tmp_path, capsys):
     path = snapshot("Llama 3.x").save(tmp_path / "f.json")
     assert cli.main(["family", str(path), "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["family"] == "Llama 3.x" and out["ranking"][0]["matched"] == 14
-    assert cli.main(["family", str(path)]) == 0 and "14/14  Llama 3.x" in capsys.readouterr().out
+    assert out["family"] == out["best_family"] == "Llama 3.x" and out["ranking"][0]["matched"] == 14
+    assert out["ranking"][0]["accuracy"] == 1.0 and "точность 100%" in out["match"]
+    assert cli.main(["family", str(path)]) == 0 and "14/14  100%  Llama 3.x" in capsys.readouterr().out

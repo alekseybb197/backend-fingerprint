@@ -16,12 +16,13 @@ from backend_fingerprint import __version__, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
-from backend_fingerprint.client import APIError, ChatClient
+from backend_fingerprint.client import APIError, ChatClient, sanitize_url
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
-from backend_fingerprint.family import family_name, rank_families
-from backend_fingerprint.fingerprint import Fingerprint, Library
+from backend_fingerprint.family import describe_family, family_name, rank_families
+from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
+from backend_fingerprint.storage import ObservationStore, StorageError, database_path
 from backend_fingerprint.thinking import ThinkingError
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
@@ -66,10 +67,10 @@ def _progress(msg: str) -> None:
 
 # --- команды ----------------------------------------------------------------
 
-def _resolve_endpoint(a: argparse.Namespace) -> tuple[str, str, str | None, list[str]]:
+def _resolve_endpoint(a: argparse.Namespace) -> tuple[str, str, str | None, list[str], str]:
     """Адрес endpoint'а: явный --base-url или маршрут по конфигу бэкендов.
 
-    Возвращает (base_url с /v1, модель без префикса бэкенда, api_key, предупреждения).
+    Возвращает (base_url с /v1, модель без префикса бэкенда, api_key, предупреждения, провайдер).
     """
     if a.base_url:
         if getattr(a, "backend", None):
@@ -77,7 +78,8 @@ def _resolve_endpoint(a: argparse.Namespace) -> tuple[str, str, str | None, list
         api_key = os.environ.get(a.api_key_env) if a.api_key_env else None
         if a.api_key_env and not api_key:
             raise CLIError(f"переменная окружения {a.api_key_env} не задана")
-        return a.base_url.rstrip("/"), a.model, api_key, []
+        base_url = a.base_url.rstrip("/")
+        return base_url, a.model, api_key, [], sanitize_url(base_url)
     if a.api_key_env:
         raise CLIError("--api-key-env используется только вместе с --base-url; для конфига бэкендов ключ берётся из adapter.yaml/adapter.env")
     cfg, warnings, root = load_backends(a.root)
@@ -86,7 +88,7 @@ def _resolve_endpoint(a: argparse.Namespace) -> tuple[str, str, str | None, list
     except ValueError as e:
         hint = f"корень настроек: {root}" if root is not None else "корень настроек не найден (--root, cwd или ~/.ba)"
         raise CLIError(f"{e}; {hint}") from None
-    return route.base_url, route.model, route.api_key, warnings
+    return route.base_url, route.model, route.api_key, warnings, route.backend.name
 
 
 def _endpoint_args(a: argparse.Namespace):
@@ -102,27 +104,46 @@ def _endpoint_args(a: argparse.Namespace):
         raise CLIError("--extra-body должен быть JSON-объектом")
     if getattr(a, "no_agent", False):
         suite.agent = None
-    base_url, model, api_key, warnings = _resolve_endpoint(a)
+    base_url, model, api_key, warnings, provider = _resolve_endpoint(a)
     for w in warnings:
         print(f"предупреждение: {w}", file=sys.stderr)
-    return suite, base_url, model, api_key, extra
+    return suite, base_url, model, api_key, extra, provider
 
 
 async def _collect(a: argparse.Namespace) -> int:
-    suite, base_url, model, api_key, extra = _endpoint_args(a)
-    async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
-                          rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
-        fp = await collect(client, suite, label=a.label, trusted=a.trusted, concurrency=a.concurrency,
-                           thinking=a.thinking, recheck=not a.no_recheck)
-    out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
-    if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
-        out = out / f"{fp.id}.json"
-    fp.save(out)
+    suite, base_url, model, api_key, extra, provider = _endpoint_args(a)
+    db_path = database_path(_library_dir(a))
+    run_id = new_fingerprint_id(a.label)
+    try:
+        with ObservationStore(db_path) as store:
+            store.start_run(run_id, provider=provider, base_url=base_url, model=model,
+                            requested_model=a.model, label=a.label, trusted=a.trusted,
+                            suite_sha256=suite.sha256())
+            try:
+                async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
+                                      rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
+                    fp = await collect(client, suite, label=a.label, trusted=a.trusted,
+                                       concurrency=a.concurrency, thinking=a.thinking,
+                                       recheck=not a.no_recheck, run_id=run_id)
+                out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
+                if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
+                    out = out / f"{fp.id}.json"
+                fp.save(out)
+                store.complete_run(run_id, fp, out)
+            except BaseException as e:
+                try:
+                    store.fail_run(run_id, e)
+                except StorageError:
+                    pass  # не заменяем исходную ошибку сбора ошибкой журнала
+                raise
+    except StorageError as e:
+        raise CLIError(f"SQLite-журнал: {e}") from None
     print(f"отпечаток: {out}")
+    print(f"журнал SQLite: {db_path}")
     print(f"  logprobs={fp.capabilities.get('logprobs')} tok={len(fp.tokenizer_deltas)} "
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
-    print(f"  семейство токенизатора: {family_name(fp) or 'не определено'}")
+    print(f"  семейство токенизатора: {describe_family(fp) or 'не определено'}")
     print(f"  шаблон чата: {template.describe(fp) or 'не определён'}")
     for line in summary.render(fp.summary):
         print(f"  {line}")
@@ -231,7 +252,7 @@ async def _stability(a: argparse.Namespace) -> int:
 
     if not 2 <= a.runs <= 50 or not 0 <= a.threshold <= 1:
         raise CLIError("--runs: от 2 до 50; --threshold: от 0 до 1")
-    suite, base_url, model, api_key, extra = _endpoint_args(a)
+    suite, base_url, model, api_key, extra, _provider = _endpoint_args(a)
     suite.latency = suite.agent = None
     if not any((suite.tokenizer, suite.logprobs, suite.sampling)):
         raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
@@ -283,15 +304,16 @@ def _family(a: argparse.Namespace) -> int:
     fp = _load_fp(a.ref, a.library)
     rows = rank_families(fp)
     step = stats.logit_step([x for reps in fp.logprobs.values() for x in reps])
-    result = {"id": fp.id, "label": fp.label, "family": family_name(fp), "logit_step": step,
+    result = {"id": fp.id, "label": fp.label, "family": family_name(fp),
+              "best_family": rows[0]["family"] if rows else None, "match": describe_family(fp), "logit_step": step,
               "precision_hint": stats.precision_hint(step), "ranking": rows[:a.top]}
     if a.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     print(f"{fp.label} ({fp.id})")
-    print(f"семейство токенизатора: {result['family'] or 'не определено'}")
+    print(f"семейство токенизатора: {result['match'] or 'не определено'}")
     for r in result["ranking"]:
-        print(f"  {r['matched']:>2}/{r['total']}  {r['family']}")
+        print(f"  {r['matched']:>2}/{r['total']}  {r['accuracy']:>4.0%}  {r['family']}")
     if not rows:
         print("  пробы сняты не набором default — сравнить с таблицей нельзя")
     print(f"шаг logits: 1/{1 / step:.0f}, похоже на {result['precision_hint']}" if step else "шаг logits: не определён")
@@ -313,7 +335,7 @@ def _template(a: argparse.Namespace) -> int:
     print("признаки: " + (", ".join(f"{k}={v}" for k, v in result["features"].items()) or "пробы не из набора default"))
     for r in result["ranking"]:
         mode = f" ({template.MODES[r['mode']]})" if r["mode"] else ""
-        print(f"  {r['matched']:>2}/{r['total']}  {r['template']}{mode}")
+        print(f"  {r['matched']:>2}/{r['total']}  {r['accuracy']:>4.0%}  {r['template']}{mode}")
     return 0
 
 
@@ -437,6 +459,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--no-recheck", action="store_true",
                    help="не переснимать с concurrency=1, если ответы испорчены (порча всё равно отмечается)")
     c.add_argument("--out", help="файл или каталог (по умолчанию <корень настроек>/fingerprints/<id>.json)")
+    c.add_argument("--library", default=None,
+                   help="каталог JSON и SQLite-журнала (по умолчанию $BACKEND_FINGERPRINT_LIBRARY или <корень>/fingerprints)")
 
     st = sub.add_parser("stability", help="измерить разброс серии снимков одного эндпоинта")
     endpoint_args(st, 0.5)
