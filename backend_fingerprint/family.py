@@ -76,18 +76,62 @@ def same_family(a: Fingerprint, b: Fingerprint) -> tuple[FamilyStatus, int, int,
     return classify(matched, len(ids)), matched, len(ids), mismatches
 
 
+@lru_cache(maxsize=1)
+def _probe_weights() -> dict[str, int]:
+    """Различительная сила пробы: сколько разных значений она даёт в таблице.
+
+    Это эвристический вес для ранжирования, а не вероятность и не новый порог same.
+    """
+    return {probe: max(1, len({row[n] for row in TABLE.values()}) - 1) for n, probe in enumerate(PROBES)}
+
+
 def rank_families(fp: Fingerprint) -> list[dict[str, Any]]:
-    """Сравнивает снимок с таблицей открытых токенизаторов; пусто, если пробы не из набора default."""
+    """Ранжирует семейства по статусу и взвешенной точности.
+
+    Статус по-прежнему определяется исходной долей совпавших проб. Веса лишь выбирают
+    наиболее подходящего кандидата и не смягчают пороги same/different.
+    """
     ids = [(n, i) for n, i in enumerate(PROBES) if i in fp.tokenizer_deltas and _known_probe(fp, i)]
     if not ids:
         return []
+    weights = _probe_weights()
     rows = []
     for name, deltas in TABLE.items():
-        matched = sum(fp.tokenizer_deltas[i] == deltas[n] for n, i in ids)
-        rows.append({"family": name, "matched": matched, "total": len(ids), "status": classify(matched, len(ids))})
-    return sorted(rows, key=lambda r: (-r["matched"], r["family"]))
+        mismatches = [{"probe": i, "candidate": fp.tokenizer_deltas[i], "reference": deltas[n]}
+                      for n, i in ids if fp.tokenizer_deltas[i] != deltas[n]]
+        matched = len(ids) - len(mismatches)
+        total_weight = sum(weights[i] for _, i in ids)
+        mismatch_weight = sum(weights[m["probe"]] for m in mismatches)
+        rows.append({"family": name, "matched": matched, "total": len(ids),
+                     "accuracy": (total_weight - mismatch_weight) / total_weight,
+                     "status": classify(matched, len(ids)), "mismatches": mismatches})
+    order = {"same": 0, "unclear": 1, "different": 2, "unknown": 3}
+    return sorted(rows, key=lambda r: (order[r["status"]], -r["accuracy"], -r["matched"], r["family"]))
+
+
+def _best_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    first = rows[0]
+    return [r for r in rows if r["status"] == first["status"] and r["accuracy"] == first["accuracy"]]
 
 
 def family_name(fp: Fingerprint) -> str | None:
+    """Строгое имя семейства: приблизительный кандидат здесь не считается подтверждением."""
     best = next(iter(rank_families(fp)), None)
     return best["family"] if best and best["status"] == "same" else None
+
+
+def describe_family(fp: Fingerprint) -> str | None:
+    """Лучший кандидат с точностью; не заменяет консервативный family_name()."""
+    best_rows = _best_rows(rank_families(fp))
+    if not best_rows:
+        return None
+    best = best_rows[0]
+    names = list(dict.fromkeys(r["family"] for r in best_rows))
+    text = (f"{' или '.join(names)}, {best['matched']} из {best['total']} проб, "
+            f"точность {best['accuracy']:.0%}")
+    suffix = {"unclear": ", приблизительное совпадение",
+              "different": ", ближайший вариант, семейство не подтверждено",
+              "unknown": ", недостаточно проб для классификации"}
+    return text + suffix.get(best["status"], "")

@@ -19,7 +19,7 @@ from backend_fingerprint.backends import (
 from backend_fingerprint.client import APIError, ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
-from backend_fingerprint.family import family_name, rank_families
+from backend_fingerprint.family import describe_family, family_name, rank_families
 from backend_fingerprint.fingerprint import Fingerprint, Library
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.thinking import ThinkingError
@@ -122,7 +122,7 @@ async def _collect(a: argparse.Namespace) -> int:
     print(f"  logprobs={fp.capabilities.get('logprobs')} tok={len(fp.tokenizer_deltas)} "
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
-    print(f"  семейство токенизатора: {family_name(fp) or 'не определено'}")
+    print(f"  семейство токенизатора: {describe_family(fp) or 'не определено'}")
     print(f"  шаблон чата: {template.describe(fp) or 'не определён'}")
     for line in summary.render(fp.summary):
         print(f"  {line}")
@@ -283,15 +283,16 @@ def _family(a: argparse.Namespace) -> int:
     fp = _load_fp(a.ref, a.library)
     rows = rank_families(fp)
     step = stats.logit_step([x for reps in fp.logprobs.values() for x in reps])
-    result = {"id": fp.id, "label": fp.label, "family": family_name(fp), "logit_step": step,
+    result = {"id": fp.id, "label": fp.label, "family": family_name(fp),
+              "best_family": rows[0]["family"] if rows else None, "match": describe_family(fp), "logit_step": step,
               "precision_hint": stats.precision_hint(step), "ranking": rows[:a.top]}
     if a.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     print(f"{fp.label} ({fp.id})")
-    print(f"семейство токенизатора: {result['family'] or 'не определено'}")
+    print(f"семейство токенизатора: {result['match'] or 'не определено'}")
     for r in result["ranking"]:
-        print(f"  {r['matched']:>2}/{r['total']}  {r['family']}")
+        print(f"  {r['matched']:>2}/{r['total']}  {r['accuracy']:>4.0%}  {r['family']}")
     if not rows:
         print("  пробы сняты не набором default — сравнить с таблицей нельзя")
     print(f"шаг logits: 1/{1 / step:.0f}, похоже на {result['precision_hint']}" if step else "шаг logits: не определён")

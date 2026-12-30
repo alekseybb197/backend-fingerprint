@@ -9,7 +9,7 @@ from statistics import median
 from typing import Any
 
 from backend_fingerprint import agent, integrity, stats, template
-from backend_fingerprint.family import family_name
+from backend_fingerprint.family import describe_family, family_name
 from backend_fingerprint.fingerprint import Fingerprint
 
 VERDICTS = {"alert": "подозрительно", "warn": "есть замечания", "info": "без замечаний"}
@@ -166,6 +166,7 @@ def build(fp: Fingerprint) -> dict[str, Any]:
         "model": {
             "requested": fp.endpoint.model,
             "tokenizer_family": family_name(fp),
+            "tokenizer_family_match": describe_family(fp),
             "chat_template": template.describe(fp),
             "logit_precision": stats.precision_hint(step),
         },
