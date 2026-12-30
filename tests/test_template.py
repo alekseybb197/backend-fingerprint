@@ -42,7 +42,7 @@ def test_each_template_is_recognised_uniquely(key):
     fp = snapshot(*key)
     assert template.template_names(fp) == [key[0]]
     best = template.rank_templates(fp)[0]
-    assert best["mode"] == key[1] and best["mismatches"] == []
+    assert best["mode"] == key[1] and best["mismatches"] == [] and best["accuracy"] == 1.0
 
 
 def test_two_features_of_old_snapshot_are_enough_for_qwen():
@@ -56,8 +56,39 @@ def test_two_features_of_old_snapshot_are_enough_for_qwen():
 def test_tool_format_depends_on_engine_and_refusal_is_not_evidence():
     assert template.template_names(snapshot(tool=130)) == ["Qwen4"]
     assert template.template_names(snapshot(tool="error", late_sys="error")) == ["Qwen4"]
-    # Обратное — признак: шаблон обязан отказать, а сервер ответил.
-    assert template.template_names(snapshot("Qwen3.5–3.8", late_sys=12, developer=6)) == []
+
+
+def test_approximate_template_has_weighted_accuracy():
+    # Наблюдение airu: база и пробелы подходят Qwen3.5–3.8, а роли принимает сервер.
+    fp = snapshot("Qwen3.5–3.8", late_sys=12, developer=6, tool=237, model="qwen3.6-35b")
+    best = template.rank_templates(fp)[0]
+    assert template.template_names(fp) == ["Qwen3.5–3.8"]
+    assert best["status"] == "different" and best["matched"] == 7 and best["total"] == 10
+    assert best["accuracy"] == pytest.approx(18 / 21)
+    assert "точность 86%" in template.describe(fp)
+    assert "приблизительное совпадение" in template.describe(fp)
+    assert template.name_mismatch(fp) is None
+
+
+def test_one_role_difference_still_returns_approximate_template():
+    # Наблюдение kl: late_sys отклонён, как ожидается, отличаются developer и tool.
+    fp = snapshot("Qwen3.5–3.8", developer=6, tool=238, model="qwen3.6-35b")
+    best = template.rank_templates(fp)[0]
+    assert template.template_names(fp) == ["Qwen3.5–3.8"]
+    assert best["status"] == "different" and best["matched"] == 8 and best["total"] == 10
+    assert best["accuracy"] == pytest.approx(19 / 21)
+    assert "точность 90%" in template.describe(fp)
+    assert template.name_mismatch(fp) is None
+
+
+def test_approximate_template_keeps_exact_status_above_it():
+    # Наблюдение pvapi: кроме серверно-зависимого tool всё совпадает с Qwen4.
+    fp = snapshot(tool=123, model="qwen3.6-35b")
+    best = template.rank_templates(fp)[0]
+    assert best["template"] == "Qwen4" and best["status"] == "same"
+    assert best["accuracy"] == pytest.approx(18 / 19)
+    assert "точность 95%" in template.describe(fp)
+    assert "точность 95%" in template.name_mismatch(fp)
 
 
 def test_hidden_system_prompt_is_separated_from_template():

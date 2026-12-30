@@ -313,7 +313,7 @@ def _template(a: argparse.Namespace) -> int:
     print("признаки: " + (", ".join(f"{k}={v}" for k, v in result["features"].items()) or "пробы не из набора default"))
     for r in result["ranking"]:
         mode = f" ({template.MODES[r['mode']]})" if r["mode"] else ""
-        print(f"  {r['matched']:>2}/{r['total']}  {r['template']}{mode}")
+        print(f"  {r['matched']:>2}/{r['total']}  {r['accuracy']:>4.0%}  {r['template']}{mode}")
     return 0
 
 
