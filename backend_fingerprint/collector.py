@@ -25,6 +25,7 @@ from backend_fingerprint.thinking import (
 
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
+MAX_RESPONSE_DIAGNOSTICS = 50  # структура ответа компактна, но повторы одинаковых ошибок не нужны бесконечно
 # Ответы, которыми endpoint сообщает «параметр не поддерживается», а не временный сбой.
 UNSUPPORTED_STATUSES = {400, 404, 422, 501}
 # Отказ принять сообщения структурной пробы. llama.cpp отвечает на ошибку шаблона кодом 500.
@@ -62,6 +63,14 @@ def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any
     if not extra_body:
         return dict(probe_hashes), context_hash
     return {key: bound_hash(value, context_hash) for key, value in probe_hashes.items()}, context_hash
+
+
+def _request_info(params: dict[str, Any]) -> dict[str, Any]:
+    """Параметры запроса без messages, tools и других потенциально объёмных объектов."""
+    out = {k: v for k, v in params.items() if v is None or isinstance(v, (str, int, float, bool))}
+    if isinstance(params.get("tools"), list):
+        out["tools_count"] = len(params["tools"])
+    return out
 
 
 def _logprob_tokens(data: dict[str, Any]) -> list[Any]:
@@ -206,10 +215,17 @@ async def collect(
             blanks.setdefault(key, Counter())[reason] += 1
         return kept
 
-    def err(msg: str) -> None:
+    def err(msg: str, *, error: APIError | None = None, probe: str | None = None,
+            params: dict[str, Any] | None = None) -> None:
         if len(fp.errors) < MAX_ERRORS_KEPT:
             fp.errors.append(msg)
         log.debug(msg)
+        if error is None or error.response_info is None:
+            return
+        records = fp.collection.setdefault("response_diagnostics", [])
+        if len(records) < MAX_RESPONSE_DIAGNOSTICS:
+            records.append({"probe": probe or "unknown", "error": error.message,
+                            "request": _request_info(params or {}), "response": error.response_info})
 
     def observe_metadata(result: ChatResult) -> None:
         model = result.data.get("model")
@@ -251,11 +267,10 @@ async def collect(
     fp.capabilities["logprobs"] = False
     if suite.logprobs and suite.logprobs.probes:
         p0 = suite.logprobs.probes[0]
+        lp_params = {"max_tokens": 1, "temperature": 0,
+                     "logprobs": True, "top_logprobs": suite.logprobs.top_k}
         try:
-            r = await call(
-                suite.messages(p0.prompt), max_tokens=1, temperature=0,
-                logprobs=True, top_logprobs=suite.logprobs.top_k,
-            )
+            r = await call(suite.messages(p0.prompt), **lp_params)
             parsed = parse_top_logprobs(r.data)
             if is_harmony(r.data):
                 fp.capabilities["logprobs"] = True
@@ -275,7 +290,8 @@ async def collect(
                 fp.notices.append(f"lp: параметр logprobs не поддерживается: {e}")
             else:
                 # Сетевой сбой или 5xx после ретраев: возможность не определена, это ошибка сбора.
-                err(f"lp: не удалось проверить поддержку logprobs: {e}")
+                err(f"lp: не удалось проверить поддержку logprobs: {e}",
+                    error=e, probe=f"lp:{p0.id}", params=lp_params)
 
     # План фиксируется после определения capabilities, но до выполнения заданий.
     # Благодаря этому отсутствие logprobs не выглядит как потеря половины снимка,
@@ -345,7 +361,7 @@ async def collect(
             elif kind == "tpl" and e.status in TEMPLATE_REJECTED:
                 raw_tpl[pid] = template.ERROR
             else:
-                err(f"{kind}:{pid}: {e}")
+                err(f"{kind}:{pid}: {e}", error=e, probe=f"{kind}:{pid}", params=params)
             return
         if kind in ("base", "tok", "tpl"):
             pt = res.usage.get("prompt_tokens")
