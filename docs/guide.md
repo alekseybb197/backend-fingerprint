@@ -154,8 +154,9 @@ logprobs, это не считается ошибкой: в отпечаток �
 `runs` соответствует одному прогону и связана со справочниками `providers`, `models`, `model_aliases`; исходный
 JSON не заменяется и не перезаписывается. В базе сохраняются путь и SHA-256 файла, хеши suite/context, метка,
 запрошенное имя модели, время, покрытие, число ошибок и сводка. Статус `running` создаётся до сетевых запросов,
-затем меняется на `complete` или `failed`; сбойный прогон тоже остаётся в истории. Ключи API, `extra_body`,
-messages и samples в SQLite не копируются. Флаг `trusted_source` относится к снимку, а не ко всему провайдеру.
+затем меняется на `complete` или `failed`; сбойный прогон тоже остаётся в истории. Сжатая копия снимка
+тоже хранится в базе вместе с ответами модели; ключи API и `extra_body` в неё не попадают. Флаг `trusted_source`
+относится к снимку, а не ко всему провайдеру.
 Таблицы `pair_baselines`, `baseline_runs` и `evaluations` резервируют связи для следующих этапов; текущий сбор
 их ещё не вычисляет и не заполняет.
 
@@ -165,6 +166,14 @@ messages и samples в SQLite не копируются. Флаг `trusted_sourc
 ```bash
 ./venv/bin/python -m backend_fingerprint history                      # обзор всех пар «провайдер + модель»
 ./venv/bin/python -m backend_fingerprint history qwen3.6 --provider pvapi --drift
+```
+
+Одной базы достаточно, чтобы передать снимки или сравнить их (ADR-0014):
+
+```bash
+./venv/bin/python -m backend_fingerprint library pack                          # добавить снимки прежних версий
+./venv/bin/python -m backend_fingerprint consensus --model qwen --library observations.sqlite3
+./venv/bin/python -m backend_fingerprint library unpack tmp/json --library observations.sqlite3
 ```
 
 В ряду прогонов отмечаются изменения шаблона, режима рассуждений, инструментов и замечаний. `--drift` дополнительно

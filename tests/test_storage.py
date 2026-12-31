@@ -3,14 +3,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
+import zlib
 
+import pytest
 import yaml
 
 from backend_fingerprint import cli
 from backend_fingerprint.client import APIError, ChatClient
 from backend_fingerprint.fingerprint import EndpointInfo, Fingerprint
-from backend_fingerprint.storage import ObservationStore, StorageError, database_path
+from backend_fingerprint import history
+from backend_fingerprint.fingerprint import Library
+from backend_fingerprint.storage import ObservationStore, StorageError, database_path, read_snapshots
 from conftest import FAKE_BASE, SMALL_SUITE, fake_http
 
 
@@ -148,3 +154,126 @@ def test_cli_collect_failure_is_recorded(tmp_path, monkeypatch):
         row = db.execute("SELECT status, file_path, error FROM runs").fetchone()
     assert row[0] == "failed" and row[1] is None and "transport error" in row[2]
     assert not list((root / "fingerprints").glob("*.json"))
+
+
+# --- снимки внутри базы (ADR-0014) ----------------------------------------
+
+def recorded(tmp_path, names=("one", "two")):
+    """Библиотека с прогонами; возвращает путь к базе и файлы."""
+    files = {}
+    with ObservationStore(database_path(tmp_path)) as store:
+        for n in names:
+            fp = snapshot(n)
+            files[n] = fp.save(tmp_path / f"{n}.json")
+            store.start_run(n, provider="airu", base_url=FAKE_BASE, model="qwen", requested_model="qwen",
+                            label=fp.label, trusted=False)
+            store.complete_run(n, fp, files[n])
+    return database_path(tmp_path), files
+
+
+def downgrade(path):
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE snapshots")
+        db.execute("PRAGMA user_version=1")
+
+
+def test_database_alone_is_a_library(tmp_path):
+    path, files = recorded(tmp_path)
+    content = {n: f.read_bytes() for n, f in files.items()}
+    assert dict(read_snapshots(path)) == content
+    alone = tmp_path / "sent" / "any-name.db"
+    alone.parent.mkdir()
+    shutil.copy(path, alone)
+    before = alone.read_bytes()
+    lib = Library.load_dir(alone)
+    assert sorted(lib.items) == ["one", "two"] and lib.items["one"].tokenizer_deltas == {"x": 1}
+    assert alone.read_bytes() == before and os.listdir(alone.parent) == ["any-name.db"]
+
+
+def test_database_in_use_is_read_with_its_wal(tmp_path):
+    path, _ = recorded(tmp_path, ("one",))
+    with ObservationStore(path) as store:
+        fp = snapshot("live")
+        store.start_run("live", provider="airu", base_url=FAKE_BASE, model="qwen", requested_model="qwen",
+                        label="l", trusted=False)
+        store.complete_run("live", fp, fp.save(tmp_path / "live.json"))
+        assert [i for i, _ in read_snapshots(path)] == ["one", "live"]
+
+
+def test_directory_library_still_reads_only_files(tmp_path):
+    _, files = recorded(tmp_path)
+    files["one"].unlink()  # удалённый файл не должен «воскресать» из базы
+    assert list(Library.load_dir(tmp_path).items) == ["two"]
+
+
+def test_old_database_is_upgraded_and_packed(tmp_path):
+    path, files = recorded(tmp_path, ("one", "two", "three"))
+    downgrade(path)
+    with pytest.raises(StorageError, match="library pack"):
+        read_snapshots(path)
+    files["two"].write_text("{}")
+    files["three"].unlink()
+    with ObservationStore(path) as store:
+        assert len(store.runs()) == 3
+        assert store.pack() == {"added": 1, "present": 0, "missing": 1, "changed": 1}
+        assert store.pack()["present"] == 1
+    assert [i for i, _ in read_snapshots(path)] == ["one"]
+
+
+def test_pack_finds_files_moved_with_the_database(tmp_path):
+    path, _ = recorded(tmp_path / "old")
+    downgrade(path)
+    (tmp_path / "old").rename(tmp_path / "new")
+    with ObservationStore(database_path(tmp_path / "new")) as store:
+        assert store.pack()["added"] == 2
+
+
+@pytest.mark.parametrize("blob", [b"not zlib", zlib.compress(b"{}"), zlib.compress(b"x" * 1000)[:12]])
+def test_damaged_copy_is_skipped(tmp_path, blob):
+    path, _ = recorded(tmp_path)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE snapshots SET data=? WHERE run_id='one'", (blob,))
+    assert [i for i, _ in read_snapshots(path)] == ["two"]
+
+
+def test_unpacked_size_is_limited(tmp_path, monkeypatch):
+    path, _ = recorded(tmp_path, ("one",))
+    monkeypatch.setattr("backend_fingerprint.storage.MAX_SNAPSHOT_BYTES", 100)
+    assert read_snapshots(path) == []
+
+
+def test_drift_works_without_files(tmp_path):
+    path, files = recorded(tmp_path)
+    for f in files.values():
+        f.unlink()
+    with ObservationStore(path) as store:
+        runs = store.runs()
+        assert history.build(runs, drift=True)[0]["runs"][1]["drift"]["text"] == "файл снимка не найден"
+        assert history.build(runs, drift=True, stored=store.snapshot)[0]["runs"][1]["drift"]["verdict"]
+
+
+def test_cli_works_with_database_only(tmp_path, capsys):
+    path, files = recorded(tmp_path / "lib")
+    content = files["one"].read_bytes()
+    shutil.copy(path, tmp_path / "x.sqlite3")
+    lib = ["--library", str(tmp_path / "x.sqlite3")]
+    assert cli.main(["compare", "one", "two", *lib]) == cli.EXIT["inconclusive"]
+    assert cli.main(["library", "list", *lib]) == 0 and cli.main(["history", *lib]) == 0
+    assert cli.main(["library", "unpack", str(tmp_path / "out"), *lib]) == 0
+    assert (tmp_path / "out" / "one.json").read_bytes() == content
+    assert cli.main(["library", "pack", *lib]) == 0
+    capsys.readouterr()
+    assert cli.main(["collect", "--base-url", FAKE_BASE, "--model", "m", "--label", "x", *lib]) == 1
+    assert "должен быть каталогом" in capsys.readouterr().err
+    downgrade(tmp_path / "x.sqlite3")
+    assert cli.main(["library", "list", *lib]) == 1 and "library pack" in capsys.readouterr().err
+
+
+def test_unpack_refuses_unsafe_names(tmp_path, capsys):
+    path, _ = recorded(tmp_path / "lib")
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("UPDATE runs SET id='../evil' WHERE id='one'")
+        db.execute("UPDATE snapshots SET run_id='../evil' WHERE run_id='one'")
+    assert cli.main(["library", "unpack", str(tmp_path / "out"), "--library", str(path)]) == 1
+    assert not (tmp_path / "evil.json").exists()

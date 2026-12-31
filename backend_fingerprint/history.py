@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
@@ -9,6 +10,7 @@ from typing import Any
 
 from backend_fingerprint.compare import RELATION_TEXT, compare
 from backend_fingerprint.fingerprint import Fingerprint
+from backend_fingerprint.storage import StorageError
 
 # Запись running старше этого срока осталась от прерванного процесса.
 STALE_AFTER = timedelta(hours=24)
@@ -53,8 +55,16 @@ def _changes(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
     return out
 
 
-def _load(run: dict[str, Any]) -> Fingerprint | str:
-    """Снимок прогона либо причина, по которой сравнивать нельзя."""
+Snapshot = Callable[[str], bytes | None]
+
+
+def _load(run: dict[str, Any], stored: Snapshot | None = None) -> Fingerprint | str:
+    """Снимок прогона из базы или файла либо причина, по которой сравнивать нельзя."""
+    try:
+        if stored and (data := stored(run["id"])) is not None:
+            return Fingerprint.parse(data, run["id"])
+    except (StorageError, ValueError) as e:
+        return f"снимок в журнале не читается: {e}"
     path = Path(run["file_path"] or "")
     if not path.is_file():
         return "файл снимка не найден"
@@ -66,10 +76,10 @@ def _load(run: dict[str, Any]) -> Fingerprint | str:
         return f"снимок не читается: {type(e).__name__}"
 
 
-def _drift(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+def _drift(old: dict[str, Any], new: dict[str, Any], stored: Snapshot | None = None) -> dict[str, Any]:
     if old["context_sha256"] != new["context_sha256"]:
         return {"verdict": None, "text": "условия сбора разные, сравнить нельзя"}
-    a, b = _load(old), _load(new)
+    a, b = _load(old, stored), _load(new, stored)
     if isinstance(a, str) or isinstance(b, str):
         return {"verdict": None, "text": a if isinstance(a, str) else b}
     rep = compare(b, a)
@@ -78,7 +88,8 @@ def _drift(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     return {"verdict": rep.verdict, "text": text}
 
 
-def build(runs: list[dict[str, Any]], *, drift: bool = False, limit: int = 20) -> list[dict[str, Any]]:
+def build(runs: list[dict[str, Any]], *, drift: bool = False, limit: int = 20,
+          stored: Snapshot | None = None) -> list[dict[str, Any]]:
     """Группирует прогоны (от старых к новым) по парам и отмечает изменения между соседними снимками."""
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for run in runs:
@@ -97,7 +108,7 @@ def build(runs: list[dict[str, Any]], *, drift: bool = False, limit: int = 20) -
                 if previous is not None:
                     view["changes"] = _changes(_view(previous), view)
                     if drift and n >= len(items) - limit:
-                        view["drift"] = _drift(previous, run)
+                        view["drift"] = _drift(previous, run, stored)
                 previous = run
             if n >= len(items) - limit:
                 views.append(view)
