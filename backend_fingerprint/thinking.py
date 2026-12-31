@@ -17,9 +17,6 @@ ThinkingMode = Annotated[Literal["auto", "off", "minimal", "as-is"], BeforeValid
 REJECTED = {400, 404, 422, 501}
 PREFLIGHT_PROMPT = "What is 17 * 23? Answer with the number only."
 PREFLIGHT_MAX_TOKENS = 512
-# Простой вопрос модель может решить без рассуждения, а на задание посложнее включить его.
-PREFLIGHT_TASK = ("Choose 20 unrelated whole numbers from 1 to 355, with no order and no pattern. "
-                  "Return only one JSON array of integers.")
 # В режиме minimal рассуждение расходует тот же max_tokens, что и ответ, поэтому пробам
 # добавляется запас. Он входит в контекст сравнения: менять — значит переснимать эталоны.
 REASONING_HEADROOM = 1024
@@ -77,18 +74,6 @@ def _preflight_thinks(result: ChatResult) -> bool:
             or choice.get("finish_reason") == "length" or not choice_text(choice).strip())
 
 
-async def _thinks(client: ChatClient) -> bool:
-    """Рассуждает ли модель хотя бы на одном из двух заданий."""
-    params = {"max_tokens": PREFLIGHT_MAX_TOKENS, "temperature": 0}
-    if _preflight_thinks(await client.chat([{"role": "user", "content": PREFLIGHT_PROMPT}], **params)):
-        return True
-    result = await client.chat([{"role": "user", "content": PREFLIGHT_TASK}], **params)
-    choice = result.choices[0] if result.choices else {}
-    details = result.usage.get("completion_tokens_details") or {}
-    # Длинный ответ здесь ещё не рассуждение: слабая модель может писать числа без остановки.
-    return bool(choice) and (hidden_reasoning(choice) or bool(details.get("reasoning_tokens")))
-
-
 def _merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     out = dict(base)
     for k, v in extra.items():
@@ -96,25 +81,42 @@ def _merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def disable_thinking(client: ChatClient) -> str:
-    """Подбирает способ и записывает его в client.extra_body. Возвращает имя способа."""
+async def disable_thinking(client: ChatClient, task: dict[str, Any] | None = None) -> tuple[str, dict[str, Any] | None]:
+    """Подбирает способ и записывает его в client.extra_body.
+
+    task — параметры настоящей длинной пробы. Одного простого вопроса мало: на нём модель может
+    ответить сразу, а на длинном задании рассуждать до конца max_tokens. Возвращает имя способа и
+    ответ на task, если рассуждения на нём отключить не удалось.
+    """
     original = client.extra_body
-    if not await _thinks(client):
-        return "не требуется"
-    tried = []
-    for name, patch in DIALECTS.items():
+    question = {"messages": [{"role": "user", "content": PREFLIGHT_PROMPT}],
+                "max_tokens": PREFLIGHT_MAX_TOKENS, "temperature": 0}
+    tried: list[str] = []
+    partial: tuple[str, dict[str, Any], dict[str, Any]] | None = None  # помогло только на простом вопросе
+    for name, patch in {"не требуется": {}, **DIALECTS}.items():
         client.extra_body = _merge(original, patch)
         try:
-            thinks = await _thinks(client)
+            if _preflight_thinks(await client.chat(**question)):
+                if patch:
+                    tried.append(f"{name}: без эффекта")
+                continue
+            if task is None:
+                return name, None
+            result = await client.chat(**task)
         except APIError as e:
-            if e.status not in REJECTED:
+            if not patch or e.status not in REJECTED:
                 client.extra_body = original
                 raise
             tried.append(f"{name}: HTTP {e.status}")
             continue
-        if not thinks:
-            return name
-        tried.append(f"{name}: без эффекта")
+        choice = result.choices[0] if result.choices else {}
+        details = result.usage.get("completion_tokens_details") or {}
+        if not (hidden_reasoning(choice) or details.get("reasoning_tokens")):
+            return name, None
+        partial = partial or (name, client.extra_body, choice)
+    if partial:
+        name, client.extra_body, choice = partial
+        return name, choice
     client.extra_body = original
     raise ThinkingError(
         "модель рассуждает, отключить не удалось (" + "; ".join(tried) + "). Задайте параметр провайдера "

@@ -117,6 +117,10 @@ def build(fp: Fingerprint) -> dict[str, Any]:
     if asked >= MIN_NUMBERS and asked - lost < MIN_NUMBERS:
         add("warn", "numbers_lost", f"числовая проба не удалась: годных ответов {asked - lost} из {asked}, "
                                     f"для сравнения нужно не меньше {MIN_NUMBERS}")
+    if skipped := c.get("numbers_skipped"):
+        add("warn", "numbers_skipped", "числовая проба не снята: на длинном задании модель рассуждает, отключить это не удалось"
+            + ("; числа нашлись в поле рассуждения, сервер, вероятно, путает его с ответом"
+               if skipped.get("answer_in_reasoning") else ""))
     if fp.errors:
         add("warn", "errors", f"ошибок при сборе: {len(fp.errors)}")
     if hits := c.get("rate_limited"):

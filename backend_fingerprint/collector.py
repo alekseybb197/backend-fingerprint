@@ -15,7 +15,7 @@ from statistics import median
 from typing import Any
 
 from backend_fingerprint import agent, integrity, numbers, summary, template
-from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
+from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, reasoning_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
 from backend_fingerprint.progress import Tracker
@@ -130,6 +130,20 @@ def parse_top_logprobs(data: dict[str, Any]) -> dict[str, float] | None:
     return None
 
 
+def _numbers_task(suite: Suite) -> dict[str, Any] | None:
+    """Первая числовая проба как проверка, что рассуждения отключены и на длинном задании."""
+    sec = suite.numbers
+    return {"messages": suite.messages(sec.probes[0].prompt), "max_tokens": sec.max_tokens, "top_p": sec.top_p,
+            "temperature": sec.temperature, "min_timeout_s": NUMBERS_TIMEOUT_S} if sec and sec.probes else None
+
+
+def _reasoning_note(choice: dict[str, Any], count: int) -> dict[str, Any]:
+    """Что было в поле рассуждения. Числа в нём означают, что сервер положил туда сам ответ."""
+    text = reasoning_text(choice.get("message") or {})
+    return {"finish_reason": choice.get("finish_reason"), "reasoning": " ".join(text.split())[:NUMBERS_EXCERPT],
+            "reasoning_chars": len(text), "answer_in_reasoning": numbers.parse(text, count)[0] is not None}
+
+
 async def collect(
     client: ChatClient,
     suite: Suite,
@@ -156,10 +170,10 @@ async def collect(
     user_extra = client.extra_body
     if user_controls_thinking(user_extra):
         thinking = "as-is"  # режим задан явно и уже входит в контекст через extra_body
-    thinking_via, thinking_tokens = None, None
+    thinking_via, thinking_tokens, numbers_thought = None, None, None
     if thinking in ("auto", "off"):
         try:
-            thinking_via = await disable_thinking(client)
+            thinking_via, numbers_thought = await disable_thinking(client, _numbers_task(suite))
             thinking = "off"
         except ThinkingError as e:
             if thinking == "off":
@@ -338,7 +352,11 @@ async def collect(
             else:
                 jobs.extend(("smp", p.id, suite.messages(p.prompt), sp) for _ in range(s.n))
     number_counts: dict[str, int] = {}
-    if suite.numbers:
+    if suite.numbers and numbers_thought:
+        # Каждый такой ответ стоит всего max_tokens и ничего не даёт, поэтому проба не снимается.
+        fp.collection["numbers_skipped"] = _reasoning_note(numbers_thought, suite.numbers.probes[0].count)
+        fp.notices.append("num: проба не снята: на длинном задании модель рассуждает, отключить это не удалось")
+    elif suite.numbers:
         np_ = {"max_tokens": suite.numbers.max_tokens + headroom, "temperature": suite.numbers.temperature,
                "top_p": suite.numbers.top_p}
         for p in suite.numbers.probes:
@@ -417,14 +435,18 @@ async def collect(
             totals[f"num:{pid}"] += 1
             thought = hidden_reasoning(choice)
             reasoning_seen += thought
-            if thought and thinking == "off":  # с рассуждением модель называет другие числа
-                values, reason = None, "рассуждение вместо ответа" if not text.strip() else "ответ с рассуждением"
+            if thought and not text.strip():
+                values, reason = None, "рассуждение вместо ответа"
+            elif thought and thinking == "off":  # с рассуждением модель называет другие числа
+                values, reason = None, "ответ с рассуждением"
             if values is not None:
                 fp.numbers[pid] = values
                 numbers_lost.pop(pid, None)
             else:
                 numbers_lost[pid] = {"reason": reason, "attempts": attempt, "finish_reason": choice.get("finish_reason"),
                                      "text": " ".join(text.split())[:NUMBERS_EXCERPT]}
+                if thought:
+                    numbers_lost[pid] |= _reasoning_note(choice, number_counts[pid])
                 if attempt < (numbers.THOUGHT_ATTEMPTS if thought else numbers.ATTEMPTS):
                     await run(job, attempt + 1)
         elif kind == "beh":
