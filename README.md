@@ -235,8 +235,7 @@ dist/backend-fingerprint scan --models models.yaml
 - Один файл, без Python на целевой машине; встроенный набор проб доступен как `--suite default`.
 - Бинарник привязан к ОС и архитектуре. На Linux он требует glibc **не новее, чем на машине сборки**:
   сборка на Ubuntu 24.04 требует glibc 2.38 и не запустится на Debian 12, Ubuntu 22.04 и RHEL 9.
-  Для переносимой сборки (glibc 2.31) используйте контейнер:
-  `docker build -f packaging/Dockerfile.build --output dist .`
+  Для переносимости собирайте на самой старой целевой системе.
 - Проверить требование к glibc у собранного файла: запустите его (например, `suites`), найдите каталог
   распаковки `/tmp/_MEI*` и выполните
   `find /tmp/_MEI* -name '*.so*' -exec objdump -T {} \; | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1`.

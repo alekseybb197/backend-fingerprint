@@ -18,7 +18,7 @@
 - `backend_fingerprint/catalog.py` — `scan` по models.yaml, выбор эталона, матрица расстояний
 - `backend_fingerprint/cli.py` — CLI (collect, compare, identify, scan, library, suites, backends)
 - `tests/fake_provider.py` — фейковый провайдер для тестов
-- `packaging/` — PyInstaller spec, точка входа, Dockerfile.build; `scripts/build.sh` — сборка бинарника
+- `packaging/` — PyInstaller spec и точка входа; `scripts/build.sh` — сборка бинарника
 
 ## Политики
 

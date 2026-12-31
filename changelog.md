@@ -2,6 +2,8 @@
 
 ## v0.6.0 — 2026-12-30
 
+- Удалена Docker-сборка бинарника: файл `packaging/Dockerfile.build` и упоминания в `README.md`,
+  `CLAUDE.md`, `scripts/build.sh` и ADR-0003; переносимая сборка — на самой старой целевой системе.
 - SQLite-журнал наблюдений `<библиотека>/observations.sqlite3` для `collect` и `scan`: справочники провайдеров, моделей и
   alias, append-only записи каждого прогона со статусом `running/complete/failed`, ссылка и SHA-256 исходного
   JSON, хеши suite/context, покрытие и сводка. Добавлены таблицы для будущих pair baseline и evaluations;

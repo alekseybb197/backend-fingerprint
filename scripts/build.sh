@@ -2,7 +2,7 @@
 # Сборка исполняемого файла backend-fingerprint через PyInstaller.
 # Запускать из корня проекта. Бинарник: dist/backend-fingerprint (Linux/macOS) или dist/backend-fingerprint.exe (Windows).
 # Бинарник привязан к ОС/архитектуре и (на Linux) к версии glibc машины сборки —
-# для переносимости собирайте на самой старой целевой системе или через packaging/Dockerfile.build.
+# для переносимости собирайте на самой старой целевой системе.
 set -euo pipefail
 
 [[ -x ./venv/bin/python ]] || { echo "нет ./venv — создайте: python3 -m venv venv" >&2; exit 1; }
