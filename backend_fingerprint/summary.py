@@ -10,7 +10,7 @@ from typing import Any
 
 from backend_fingerprint import agent, integrity, stats, template
 from backend_fingerprint.family import describe_family, family_name
-from backend_fingerprint.fingerprint import Fingerprint
+from backend_fingerprint.fingerprint import Fingerprint, model_key
 
 VERDICTS = {"alert": "подозрительно", "warn": "есть замечания", "info": "без замечаний"}
 ICONS = {"alert": "❗", "warn": "⚠️", "info": "·"}
@@ -44,7 +44,7 @@ def _speed(fp: Fingerprint) -> dict[str, Any]:
 
 
 def _same_model(requested: str, observed: str) -> bool:
-    a, b = (x.rsplit("/", 1)[-1].casefold() for x in (requested, observed))
+    a, b = model_key(requested), model_key(observed)
     return a in b or b in a
 
 
@@ -85,7 +85,10 @@ def build(fp: Fingerprint) -> dict[str, Any]:
     if ranked and ranked[0]["status"] == "wrapped":
         add("warn", "hidden_prompt", f"к запросу добавляется около {ranked[0]['extra_tokens']} токенов сверх шаблона: "
                                      "похоже на скрытый системный промпт")
-    if len(fp.observed_models) > 1:
+    elif extra := template.default_system_tokens(fp):
+        add("warn", "default_system", f"если системного сообщения нет, провайдер добавляет своё, около {extra} токенов: "
+                                      "почти все пробы сняты с ним, и это может отличать их от эталона")
+    if len({model_key(m) for m in fp.observed_models}) > 1:
         add("alert", "mixed_models", f"в ответах разные имена моделей: {', '.join(sorted(fp.observed_models))}")
     elif other := [m for m in fp.observed_models if not _same_model(fp.endpoint.model, m)]:
         add("warn", "renamed_model", f"запрошена {fp.endpoint.model}, в ответах указана {other[0]}")

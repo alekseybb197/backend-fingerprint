@@ -126,6 +126,11 @@ def new_fingerprint_id(label: str) -> str:
     return f"{slug}-{ts}-{secrets.token_hex(3)}"
 
 
+def model_key(name: str) -> str:
+    """Имя модели без префикса поставщика: шлюзы отдают то «qwen/qwen3.8-flash», то «qwen3.8-flash»."""
+    return name.rsplit("/", 1)[-1].casefold()
+
+
 class Library:
     """Каталог эталонных отпечатков (*.json)."""
 

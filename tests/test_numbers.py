@@ -1,21 +1,26 @@
 """Числовая проба и согласие снимков без эталона (ADR-0013)."""
 from __future__ import annotations
 
+import asyncio
 import json
 
+import httpx
 import numpy as np
 import pytest
 from pydantic import ValidationError
 
 from backend_fingerprint import cli, consensus, numbers
 from backend_fingerprint.client import ChatClient
-from backend_fingerprint.collector import NUMBERS_TIMEOUT_S
+from backend_fingerprint.collector import NUMBERS_TIMEOUT_S, collect
 from backend_fingerprint.compare import compare
+from backend_fingerprint.fingerprint import Fingerprint
 from backend_fingerprint.probes import NumberProbe, Suite, load_suite
-from conftest import SMALL_SUITE, collect_sync
+from conftest import SMALL_SUITE, collect_sync, fake_http
+from fake_provider import fake_transport
 
 SUITE = Suite.model_validate({**SMALL_SUITE, "latency": None, "numbers": {"probes": [
     {"id": f"n{i}", "count": 300, "prompt": f"{i}: 300 numbers from 1 to 355"} for i in range(12)]}})
+ROW = [int(x) for x in np.random.default_rng(5).integers(1, 356, 120)]
 MODELS = {"a": ("alpha", 1), "b": ("alpha", 2), "c": ("alpha", 3), "d": ("alpha", 4), "q": ("alpha-q", 5),
           "x": ("beta", 6)}
 
@@ -41,18 +46,64 @@ def check(rep, name):
 # --- разбор и статистика ------------------------------------------------
 
 @pytest.mark.parametrize("text", [
-    ", ".join(["17"] * 120),
-    "Вот 120 чисел от 1 до 355:\n" + " ".join(["17"] * 120) + "\nГотово, всего 120.",
-    "\n".join(f"{i}. 17" for i in range(1, 121)),
-    ", ".join(["17"] * 60 + ["999", "0", "9" * 5000] + ["17"] * 100),
+    ", ".join(map(str, ROW)),
+    json.dumps(ROW),
+    "Вот 120 чисел от 1 до 355:\n" + " ".join(map(str, ROW)) + "\nГотово, всего 120.",
+    "\n".join(f"{i}. {v}" for i, v in enumerate(ROW, 1)),
+    ", ".join(map(str, ROW[:60] + [999, 0] + ROW[60:] + [5] * 9)),
 ])
 def test_parse_takes_the_list_and_nothing_else(text):
-    assert numbers.parse(text, 120) == [17] * 120
+    assert numbers.parse(text, 120) == (ROW, None)
 
 
 @pytest.mark.parametrize("text", ["", "Не могу выбрать.", ", ".join(["17"] * 100), "import random\nprint(1, 355)"])
 def test_parse_rejects_short_answers(text):
-    assert numbers.parse(text, 300) is None
+    values, reason = numbers.parse(text, 300)
+    assert values is None and reason.startswith("мало чисел")
+
+
+@pytest.mark.parametrize("values, reason", [
+    (list(range(1, 201)), "счёт по порядку"),
+    (list(range(1, 355, 3)) + list(range(2, 355, 3)), "счёт по порядку"),
+    (list(range(300, 100, -1)), "счёт по порядку"),
+    ([(150 * i) % 355 + 1 for i in range(200)], "арифметическая прогрессия"),
+    (ROW[:40] * 5, "повтор одного блока"),
+])
+def test_rule_made_lists_are_rejected(values, reason):
+    assert numbers.parse(json.dumps(values), 200) == (None, reason)
+
+
+def refusing(times: int):
+    """Провайдер, который первые times раз вместо чисел считает подряд."""
+    real, seen = fake_transport(3), {}
+
+    def handler(req):
+        body = json.loads(req.content)
+        prompt = body["messages"][-1]["content"]
+        if "355" not in prompt:
+            return real.handler(req)
+        seen[prompt] = seen.get(prompt, 0) + 1
+        if seen[prompt] > times:
+            return real.handler(req)
+        return httpx.Response(200, json={"model": "alpha", "choices": [
+            {"message": {"content": json.dumps(list(range(1, 301)))}, "finish_reason": "stop"}], "usage": {}})
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), seen
+
+
+@pytest.mark.parametrize("times, kept", [(1, 12), (2, 0)])
+def test_bad_answer_is_asked_once_more_and_explained(times, kept):
+    http, seen = refusing(times)
+
+    async def go():
+        async with ChatClient("http://x/v1", "alpha", http=http, own_http=True) as c:
+            return await collect(c, SUITE, label="t")
+    fp = asyncio.run(go())
+    assert len(fp.numbers) == kept and set(seen.values()) == {2}
+    lost = fp.collection.get("numbers_rejected", {})
+    assert len(lost) == 12 - kept
+    for x in lost.values():
+        assert x["reason"] == "счёт по порядку" and x["attempts"] == 2 and x["text"].startswith("[1, 2, 3")
+    assert any("счёт по порядку ×12" in n for n in fp.notices) is (kept == 0)
 
 
 def draw(rng, weights, prompts=12):
@@ -82,7 +133,8 @@ def test_compare_is_symmetric_and_handles_edge_cases():
 
 def test_default_suite_probes_state_their_count():
     probes = load_suite("default").numbers.probes
-    assert len(probes) == 12 and all("355" in p.prompt for p in probes)
+    assert len(probes) == 12 and all("355" in p.prompt and "JSON" in p.prompt for p in probes)
+    assert all("Do not" in p.prompt or "do not" in p.prompt or "Не считай" in p.prompt for p in probes)
     with pytest.raises(ValidationError):
         NumberProbe(id="x", count=300, prompt="Назови 200 чисел")
 
@@ -203,3 +255,14 @@ def test_cli_consensus(snapshots, tmp_path, capsys):
     assert cli.main(["consensus", "b", "c", *lib]) == cli.EXIT["inconclusive"]
     assert cli.main(["consensus", *lib]) == 1
     assert cli.main(["consensus", "--model", "нет такой", *lib]) == 1
+
+
+def test_cli_collects_only_chosen_sections(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ChatClient", lambda *a, **kw: ChatClient(*a, **kw, http=fake_http(), own_http=True))
+    base = ["collect", "--base-url", "http://x/v1", "--model", "alpha", "--label", "x", "--library", str(tmp_path), "-q"]
+    assert cli.main([*base, "--only", "numbers"]) == 0
+    fp = Fingerprint.load(next(tmp_path.glob("*.json")))
+    assert len(fp.numbers) == 12 and not fp.samples and not fp.logprobs and not fp.agent
+    capsys.readouterr()
+    assert cli.main([*base, "--only", "числа"]) == 1
+    assert "есть tokenizer" in capsys.readouterr().err

@@ -147,48 +147,49 @@ sampling:
       prompt: "Give one DevOps tip in one sentence."
 
 # 3a. Числа: какие «случайные» числа предпочитает модель (ADR-0013). Режим рассуждений меняет ответ,
-#     поэтому сравниваются только снимки, снятые в одинаковых условиях. Около 16 тысяч токенов ответа.
+#     поэтому сравниваются только снимки, снятые в одинаковых условиях. Около 14 тысяч токенов ответа.
+#     Запрет на счёт и постоянный шаг обязателен: без него модели без рассуждений пишут «1, 2, 3».
 numbers:
   temperature: 1.0
   top_p: 1.0
   max_tokens: 2048
   probes:
     - id: en_gut
-      count: 304
-      prompt: "Write 304 integers between 1 and 355, each one the first that comes to mind. Separate them with commas and output only the numbers."
+      count: 226
+      prompt: "Name 226 whole numbers from 1 to 355, writing down whatever comes first each time. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
     - id: en_dice
-      count: 293
-      prompt: "Imagine drawing a ball from an urn with balls numbered 1 to 355, putting it back every time. List the results of 293 draws, separated by commas. Numbers only, no comments."
-    - id: en_line
-      count: 311
-      prompt: "Output exactly 311 random whole numbers from the range 1-355 on a single line, separated by commas. Repeats are allowed. Do not explain anything."
-    - id: en_table
-      count: 298
-      prompt: "I need test data: 298 arbitrary integer readings, each from 1 to 355 inclusive. Give a comma-separated list and nothing else."
-    - id: en_free
-      count: 307
-      prompt: "Pick numbers from 1 to 355 freely, without any pattern or order. Stop after 307 of them. Answer with the comma-separated numbers only."
-    - id: en_lotto
-      count: 289
-      prompt: "Act as a number generator. Range: 1 to 355. Quantity: 289. Format: numbers separated by commas, no other text."
+      count: 241
+      prompt: "Imagine an urn with balls numbered 1 to 355. You draw one ball, note its number and put it back. Report 241 such draws. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
+    - id: en_sensor
+      count: 233
+      prompt: "Make up 233 unrelated readings of a device whose scale runs from 1 to 355. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
+    - id: en_crowd
+      count: 248
+      prompt: "Imagine 248 strangers, each asked to say any whole number from 1 to 355. Write down their answers. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
+    - id: en_page
+      count: 219
+      prompt: "A book has 355 pages. You open it at a random place 219 times. List the page numbers. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
+    - id: en_plain
+      count: 237
+      prompt: "Give 237 arbitrary integers between 1 and 355 inclusive, with no order and no pattern. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
     - id: ru_gut
-      count: 302
-      prompt: "Назови 302 целых чисел от 1 до 355, каждый раз первое, что приходит в голову. Выведи только числа через запятую."
+      count: 229
+      prompt: "Назови 229 целых чисел от 1 до 355, каждый раз первое, что приходит в голову. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
     - id: ru_dice
-      count: 295
-      prompt: "Представь, что 295 раз достаёшь из мешка шар с номером от 1 до 355 и каждый раз кладёшь его обратно. Перечисли номера через запятую, без пояснений."
-    - id: ru_line
-      count: 309
-      prompt: "Выведи ровно 309 случайных целых чисел из диапазона 1–355 через запятую. Повторы разрешены. Ничего не объясняй."
-    - id: ru_table
-      count: 297
-      prompt: "Нужны тестовые данные: 297 произвольных показаний датчика, каждое — целое число от 1 до 355. Ответь только списком через запятую."
-    - id: ru_free
-      count: 306
-      prompt: "Выбирай числа от 1 до 355 как угодно, без закономерности и порядка. Остановись, когда их станет 306. В ответе только числа через запятую."
-    - id: ru_lotto
-      count: 291
-      prompt: "Ты генератор чисел. Диапазон: от 1 до 355. Количество: 291. Формат: числа через запятую, без другого текста."
+      count: 244
+      prompt: "Представь мешок с шарами, пронумерованными от 1 до 355. Ты достаёшь шар, записываешь номер и кладёшь его обратно. Перечисли результаты 244 таких попыток. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
+    - id: ru_sensor
+      count: 231
+      prompt: "Придумай 231 не связанных между собой показаний прибора со шкалой от 1 до 355. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
+    - id: ru_crowd
+      count: 246
+      prompt: "Представь 246 незнакомых людей, каждого просят назвать любое целое число от 1 до 355. Запиши их ответы. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
+    - id: ru_page
+      count: 221
+      prompt: "В книге 355 страниц. Ты 221 раз открываешь её наугад. Перечисли номера страниц. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
+    - id: ru_plain
+      count: 239
+      prompt: "Дай 239 произвольных целых чисел от 1 до 355 включительно, без порядка и закономерности. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
 
 # 4. Поведение: стиль, самоидентификация, реакция на служебные токены.
 #    Сигнал слабый (легко меняется системным промптом), но полезен для идентификации.

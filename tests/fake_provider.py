@@ -78,6 +78,8 @@ def fake_transport(seed: int = 0) -> httpx.MockTransport:
                 idx = int(np.argmax(lg))
             else:
                 p = np.exp(_log_softmax(lg / temp))
+                p[[VOCAB.index(t) for t in toks[-7:]]] = 0.0  # повтор подряд — признак порчи (integrity)
+                p /= p.sum()
                 idx = int(live.choice(V, p=p))
             if pos == 0 and top_k:
                 order = np.argsort(-lp)[:top_k]
