@@ -18,6 +18,7 @@ from backend_fingerprint import agent, integrity, numbers, summary, template
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
+from backend_fingerprint.progress import Tracker
 from backend_fingerprint.thinking import (
     REASONING_HEADROOM, ThinkingError, ThinkingMode, choice_thinks, disable_thinking, limit_thinking,
     user_controls_thinking,
@@ -139,6 +140,7 @@ async def collect(
     thinking: ThinkingMode = "as-is",
     recheck: bool = True,
     run_id: str | None = None,
+    track: Tracker | None = None,
 ) -> Fingerprint:
     """Снимает отпечаток. Если ответы испорчены, а запросы шли параллельно, снимок повторяется
     с concurrency=1 (recheck=False отключает повтор); оба результата остаются в collection.integrity."""
@@ -148,6 +150,8 @@ async def collect(
     # Копия: подобранный параметр не должен остаться в клиенте и сойти за пользовательский
     # при следующем сборе (stability снимает несколько отпечатков одним клиентом).
     client = copy.copy(client)
+    track = track or Tracker(label)
+    track.begin(client)
     user_extra = client.extra_body
     if user_controls_thinking(user_extra):
         thinking = "as-is"  # режим задан явно и уже входит в контекст через extra_body
@@ -220,6 +224,7 @@ async def collect(
 
     def err(msg: str, *, error: APIError | None = None, probe: str | None = None,
             params: dict[str, Any] | None = None) -> None:
+        track.errors += 1
         if len(fp.errors) < MAX_ERRORS_KEPT:
             fp.errors.append(msg)
         log.debug(msg)
@@ -433,7 +438,16 @@ async def collect(
                     text = "не JSON"
             fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append(text)
 
-    await asyncio.gather(*(run(j) for j in jobs))
+    async def tracked(job: tuple[str, str, list[dict[str, str]], dict[str, Any]]) -> None:
+        try:
+            await run(job)
+        finally:
+            track.step()
+
+    later = (agent.planned_runs(suite.agent.repeats) if suite.agent else 0) + (suite.latency.runs if suite.latency else 0)
+    track.plan(len(jobs) + later)
+    track.stage = "пробы"
+    await asyncio.gather(*(tracked(j) for j in jobs))
     if rates:
         fp.collection["load"] = {"concurrency": max(1, concurrency), "tps": round(median(rates), 1),
                                  "answers": len(rates)}
@@ -446,9 +460,11 @@ async def collect(
             if recheck and concurrency > 1:
                 log.warning("снимаю отпечаток заново с concurrency=1")
                 again = None
+                track.repeat = True
                 try:
                     again = await collect(original_client, suite, label=label, trusted=trusted, concurrency=1,
-                                          rng=rng, thinking=original_thinking, run_id=run_id)
+                                          rng=rng, thinking=original_thinking, run_id=run_id,
+                                          track=track)
                 except (APIError, ThinkingError) as e:
                     fp.notices.append(f"повторить снимок с concurrency=1 не удалось: {e}")
                 if again is not None:
@@ -459,6 +475,8 @@ async def collect(
                         again.summary = summary.build(again)
                         return again
                     fp.notices.append("повторный снимок с concurrency=1 неполон, оставлен первый")
+                track.repeat = False
+                track.plan(later)
             fp.notices.insert(0, integrity.describe(damage))
         elif damage["localized"]:
             fp.notices.append(integrity.describe_localized(damage))
@@ -508,12 +526,14 @@ async def collect(
         fp.notices.insert(0, mismatch)
 
     if suite.agent:
+        track.stage = "инструменты"
         fp.agent = await agent.evaluate(call, repeats=suite.agent.repeats, max_steps=suite.agent.max_steps,
-                                        max_tokens=suite.agent.max_tokens + headroom, on_error=err)
+                                        max_tokens=suite.agent.max_tokens + headroom, on_error=err, on_done=track.step)
 
     # --- латентность: последовательно, чтобы не мерить собственную конкуренцию запросов
     if suite.latency:
         fp.capabilities["stream_usage"] = False
+        track.stage = "скорость"
         for _ in range(suite.latency.runs):
             try:
                 sr = await client.chat_stream(
@@ -523,6 +543,8 @@ async def collect(
             except APIError as e:
                 err(f"lat: {e}")
                 continue
+            finally:
+                track.step()
             if sr.ttft_s is None:
                 err("lat: пустой поток")
                 continue

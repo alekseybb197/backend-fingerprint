@@ -22,6 +22,7 @@ from backend_fingerprint.compare import Thresholds, compare, identify, render_re
 from backend_fingerprint.family import describe_family, family_name, rank_families
 from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
+from backend_fingerprint.progress import Display
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path, record_run
 from backend_fingerprint.thinking import ThinkingError
 
@@ -59,10 +60,6 @@ def _load_fp(ref: str, library_dir: str) -> Fingerprint:
     if fp is None:
         raise CLIError(f"отпечаток {ref!r} не найден ни как файл, ни как id/label в {library_dir}")
     return fp
-
-
-def _progress(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)
 
 
 # --- команды ----------------------------------------------------------------
@@ -121,9 +118,11 @@ async def _collect(a: argparse.Namespace) -> int:
                     trusted=a.trusted, suite_sha256=suite.sha256()) as record:
         async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
                               rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
-            fp = await collect(client, suite, label=a.label, trusted=a.trusted,
-                               concurrency=a.concurrency, thinking=a.thinking,
-                               recheck=not a.no_recheck, run_id=run_id)
+            async with Display(enabled=not a.quiet) as display:
+                with display.track() as track:
+                    fp = await collect(client, suite, label=a.label, trusted=a.trusted,
+                                       concurrency=a.concurrency, thinking=a.thinking,
+                                       recheck=not a.no_recheck, run_id=run_id, track=track)
         out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
         if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
             out = out / f"{fp.id}.json"
@@ -179,11 +178,15 @@ def _scan(a: argparse.Namespace) -> int:
         raise CLIError(f"{a.models}: {e}") from None
     only = [x.strip() for x in a.only.split(",") if x.strip()] if a.only else None
     try:
-        items, _ = asyncio.run(scan(
-            cfg, a.library, only=only, parallel=a.parallel, skip_existing=a.skip_existing,
-            top=a.top, run_compare=not a.no_compare, thresholds=_thresholds(a.thresholds),
-            progress=None if a.quiet else _progress,
-        ))
+        async def run():
+            async with Display(enabled=not a.quiet) as display:
+                items, _library = await scan(
+                    cfg, a.library, only=only, parallel=a.parallel, skip_existing=a.skip_existing,
+                    top=a.top, run_compare=not a.no_compare, thresholds=_thresholds(a.thresholds),
+                    progress=display.say, track=display.track,
+                )
+            return items
+        items = asyncio.run(run())
     except ValueError as e:
         raise CLIError(str(e)) from None
     summary = scan_summary(items)
@@ -250,9 +253,12 @@ async def _stability(a: argparse.Namespace) -> int:
         raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
     async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
                           rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
-        fps = [await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency,
-                           thinking=a.thinking, recheck=False)
-               for i in range(a.runs)]
+        fps = []
+        async with Display(enabled=not a.quiet) as display:
+            for i in range(a.runs):
+                with display.track(f"[{i + 1}/{a.runs}]") as track:
+                    fps.append(await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency,
+                                             thinking=a.thinking, recheck=False, track=track))
     result = summarize(fps, a.threshold)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return {"stable": 0, "unstable": 3, "inconclusive": 4}[result["verdict"]]
@@ -476,6 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--rpm", type=_positive, help="не больше N запросов в минуту (без ключа темп подбирается по 429)")
         sp.add_argument("--rate-limit-wait", type=_positive, default=300.0,
                         help="сколько секунд один запрос может ждать снятия 429 (по умолчанию 300)")
+        sp.add_argument("-q", "--quiet", action="store_true", help="без строки состояния в stderr")
         sp.add_argument("--extra-body", help="JSON-объект дополнительных параметров запроса")
         sp.add_argument("--thinking", choices=["auto", "off", "minimal", "as-is"], default="auto",
                         help="auto (по умолчанию) — отключить рассуждения, а если нельзя — сократить; "

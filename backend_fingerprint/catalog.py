@@ -13,9 +13,10 @@ import os
 import random
 import re
 import secrets
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, ContextManager
 
 import httpx
 import numpy as np
@@ -27,6 +28,7 @@ from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import RELATION_TEXT, Report, Thresholds, compare, fingerprint_distance, identify
 from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
 from backend_fingerprint.probes import load_suite
+from backend_fingerprint.progress import Tracker
 from backend_fingerprint.storage import database_path, record_run
 from backend_fingerprint.thinking import ThinkingMode
 
@@ -116,10 +118,11 @@ class ScanItem:
 
 HttpFactory = Callable[[], httpx.AsyncClient]
 Progress = Callable[[str], None]
+Track = Callable[[str], ContextManager[Tracker]]
 
 
 async def _collect_one(cfg: ScanConfig, spec: ModelSpec, *, http_factory: HttpFactory | None,
-                       run_id: str | None = None) -> Fingerprint:
+                       run_id: str | None = None, track: Tracker | None = None) -> Fingerprint:
     ep = cfg.endpoints[spec.endpoint]
     api_key = None
     if ep.api_key_env:
@@ -135,7 +138,7 @@ async def _collect_one(cfg: ScanConfig, spec: ModelSpec, *, http_factory: HttpFa
                           rpm=ep.rpm, rate_limit_wait_s=ep.rate_limit_wait_s) as client:
         return await collect(client, suite, label=spec.label, trusted=spec.trusted,
                              concurrency=spec.concurrency or cfg.defaults.concurrency, rng=rng,
-                             thinking=spec.thinking or cfg.defaults.thinking, run_id=run_id)
+                             thinking=spec.thinking or cfg.defaults.thinking, run_id=run_id, track=track)
 
 
 async def scan(
@@ -150,6 +153,7 @@ async def scan(
     thresholds: Thresholds | None = None,
     http_factory: HttpFactory | None = None,
     progress: Progress | None = None,
+    track: Track | None = None,
 ) -> tuple[list[ScanItem], Library]:
     """Снимает отпечатки выбранных моделей, сохраняет в библиотеку и сопоставляет с ней."""
     lib_dir = Path(library_dir)
@@ -171,7 +175,7 @@ async def scan(
         log.warning("Параллельный scan: замеры латентности могут влиять друг на друга")
     sem = asyncio.Semaphore(max(1, parallel))
 
-    async def run(item: ScanItem) -> None:
+    async def run(number: int, item: ScanItem) -> None:
         if skip_existing and item.spec.label in existing:
             item.skipped = True
             say(f"• {item.spec.label}: уже есть в библиотеке, пропуск")
@@ -184,7 +188,8 @@ async def scan(
                                 base_url=cfg.endpoints[item.spec.endpoint].base_url,
                                 model=item.spec.model, requested_model=item.spec.model,
                                 label=item.spec.label, trusted=item.spec.trusted) as record:
-                    fp = await _collect_one(cfg, item.spec, http_factory=http_factory, run_id=run_id)
+                    with track(f"[{number}/{len(items)}] {item.spec.label}") if track else nullcontext() as t:
+                        fp = await _collect_one(cfg, item.spec, http_factory=http_factory, run_id=run_id, track=t)
                     item.path = fp.save(lib_dir / f"{fp.id}.json")
                     record.complete(fp, item.path)
             except Exception as e:  # одна модель не должна срывать весь прогон
@@ -194,7 +199,7 @@ async def scan(
             item.fingerprint = fp
             say(f"✓ {item.spec.label}: {item.path.name} (ошибок сбора: {len(fp.errors)})")
 
-    await asyncio.gather(*(run(i) for i in items))
+    await asyncio.gather(*(run(n, i) for n, i in enumerate(items, 1)))
 
     # Сопоставление — после сбора всех моделей, чтобы новые снимки видели друг друга.
     collected = {i.fingerprint.id: i.fingerprint for i in items if i.fingerprint}

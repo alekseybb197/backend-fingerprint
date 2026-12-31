@@ -11,6 +11,7 @@
 - `backend_fingerprint/stats.py` — JS для top-k logprobs, char-ngram признаки, MMD-тест
 - `backend_fingerprint/compare.py` — проверки, вердикт, `fingerprint_distance`, identify, вывод
 - `backend_fingerprint/storage.py`, `history.py` — SQLite-журнал прогонов и команда `history`
+- `backend_fingerprint/progress.py` — строка состояния при сборе
 - `backend_fingerprint/numbers.py` — числовая проба: разбор ответа и парный тест
 - `backend_fingerprint/consensus.py` — согласие снимков без эталона, медианы по группе, команда `consensus`
 - `backend_fingerprint/summary.py` — сводка `summary` в начале отпечатка

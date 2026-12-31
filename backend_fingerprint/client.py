@@ -100,6 +100,30 @@ def _response_info(r: httpx.Response, data: Any = None, *, parsed: bool) -> dict
 
 
 @dataclass
+class Activity:
+    """Признаки жизни клиента для строки состояния (progress.py)."""
+    in_flight: int = 0
+    retries: int = 0
+    last_reply: float | None = None  # time.monotonic() последнего ответа сервера, в том числе с ошибкой
+
+    def touch(self) -> None:
+        self.last_reply = time.monotonic()
+
+    async def watch(self, send: Callable[[], Awaitable[T]]) -> T:
+        self.in_flight += 1
+        try:
+            result = await send()
+        except APIError as e:
+            if not e.transport:
+                self.touch()
+            raise
+        finally:
+            self.in_flight -= 1
+        self.touch()
+        return result
+
+
+@dataclass
 class ChatResult:
     data: dict[str, Any]
     latency_s: float
@@ -159,6 +183,7 @@ class ChatClient:
         self.timeout_s = timeout_s
         self.max_retries = max_retries
         self.gate = RateGate(rpm)
+        self.activity = Activity()  # общий для копий клиента, как и gate
         self.rate_limit_wait_s = rate_limit_wait_s
         self.extra_body = dict(extra_body or {})
         self.extra_headers = dict(extra_headers or {})
@@ -201,7 +226,7 @@ class ChatClient:
         while True:
             sent_at = await self.gate.wait()
             try:
-                result = await send()
+                result = await self.activity.watch(send)
             except APIError as e:
                 if self.max_retries == 0:
                     raise
@@ -217,6 +242,7 @@ class ChatClient:
                 retryable = e.transport or (e.status in RETRY_STATUSES and not e.quota)
                 if not retryable or failures >= self.max_retries:
                     raise
+                self.activity.retries += 1
                 await self._backoff(failures, e.retry_after)
                 failures += 1
                 continue
@@ -293,6 +319,7 @@ class ChatClient:
                         if piece:
                             if ttft is None:
                                 ttft = time.perf_counter() - t0
+                            self.activity.touch()
                             parts.append(piece)
                             chunks += 1
         except httpx.TransportError as e:

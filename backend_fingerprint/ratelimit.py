@@ -59,6 +59,15 @@ class RateGate:
                 return now
             await asyncio.sleep(self._next - now)
 
+    @property
+    def slowed(self) -> bool:
+        """Темп заметно снижен после 429, поэтому запросы уходят с промежутками."""
+        return self.interval >= self.base_interval + MIN_PENALTY_S
+
+    def pause_left(self) -> float:
+        """Сколько секунд осталось до конца общей паузы после 429."""
+        return max(0.0, self._paused_until - time.monotonic())
+
     def penalize(self, sent_at: float, delay: float) -> None:
         self.hits += 1
         now = time.monotonic()
