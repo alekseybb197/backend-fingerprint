@@ -222,9 +222,12 @@ class ChatClient:
         """Общая политика повторов. 429 считается отдельно от сбоев: это не поломка,
         и ограничен он временем ожидания, а не числом попыток."""
         failures = throttled = 0
-        started = time.monotonic()
+        waited = 0.0  # только паузы из-за 429: долгий ответ модели в предел ожидания не входит
         while True:
+            queued_at = time.monotonic()
             sent_at = await self.gate.wait()
+            if throttled:
+                waited += time.monotonic() - queued_at
             try:
                 result = await self.activity.watch(send)
             except APIError as e:
@@ -232,7 +235,6 @@ class ChatClient:
                     raise
                 if e.status == 429 and not e.quota:
                     delay = e.retry_after if e.retry_after is not None else default_delay(throttled)
-                    waited = time.monotonic() - started
                     if waited + delay > self.rate_limit_wait_s:
                         raise APIError(429, f"{e.message} (ожидание {waited:.0f} с, нужно ещё {delay:.0f} с, "
                                             f"предел {self.rate_limit_wait_s:.0f} с)") from None

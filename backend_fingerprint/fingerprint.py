@@ -103,7 +103,12 @@ class Fingerprint(BaseModel):
 
     @classmethod
     def load(cls, path: str | Path) -> "Fingerprint":
-        fp = cls.model_validate_json(Path(path).read_text(encoding="utf-8"))
+        return cls.parse(Path(path).read_bytes(), str(path))
+
+    @classmethod
+    def parse(cls, data: bytes, path: str) -> "Fingerprint":
+        """Отпечаток из содержимого файла; path нужен только для сообщений об ошибках."""
+        fp = cls.model_validate_json(data)
         if fp.schema_version not in SUPPORTED_SCHEMA_VERSIONS:
             raise ValueError(
                 f"{path}: schema_version {fp.schema_version}, поддерживаются {sorted(SUPPORTED_SCHEMA_VERSIONS)}"
@@ -126,8 +131,13 @@ def new_fingerprint_id(label: str) -> str:
     return f"{slug}-{ts}-{secrets.token_hex(3)}"
 
 
+def model_key(name: str) -> str:
+    """Имя модели без префикса поставщика: шлюзы отдают то «qwen/qwen3.8-flash», то «qwen3.8-flash»."""
+    return name.rsplit("/", 1)[-1].casefold()
+
+
 class Library:
-    """Каталог эталонных отпечатков (*.json)."""
+    """Отпечатки из каталога (*.json) или из SQLite-журнала."""
 
     def __init__(self, items: dict[str, Fingerprint] | None = None):
         self.items: dict[str, Fingerprint] = items or {}
@@ -136,6 +146,17 @@ class Library:
     def load_dir(cls, path: str | Path) -> "Library":
         items: dict[str, Fingerprint] = {}
         d = Path(path)
+        if d.is_file():
+            from backend_fingerprint.storage import read_snapshots  # storage сам импортирует этот модуль
+            sources = [(f"{d}:{run_id}", data) for run_id, data in read_snapshots(d)]
+            for name, data in sources:
+                try:
+                    fp = Fingerprint.parse(data, name)
+                except ValueError as e:
+                    log.warning("пропускаю %s: %s", name, e)
+                    continue
+                items[fp.id] = fp
+            return cls(items)
         if d.is_dir():
             for f in sorted(d.glob("*.json")):
                 try:

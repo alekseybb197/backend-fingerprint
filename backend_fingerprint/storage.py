@@ -1,13 +1,15 @@
 """SQLite-журнал прогонов: справочники, исходные наблюдения и будущие агрегаты.
 
-JSON остаётся полным и самодостаточным отпечатком. В базе хранятся только координаты
-наблюдения, ссылка и хеш файла, сводка и служебные поля для последующей аналитики.
+В базе хранятся координаты наблюдения, ссылка и хеш файла, сводка и сжатая копия самого файла.
+Поэтому одной базы достаточно, чтобы сравнивать снимки; JSON остаётся удобной для чтения формой.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,7 +18,9 @@ from typing import Any
 from backend_fingerprint.client import sanitize_url
 from backend_fingerprint.fingerprint import Fingerprint, utcnow
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024  # защита от сжатой «бомбы» в чужой базе
+log = logging.getLogger(__name__)
 DB_FILENAME = "observations.sqlite3"
 
 SCHEMA = """
@@ -87,6 +91,11 @@ CREATE TABLE IF NOT EXISTS evaluations (
     reliability_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS snapshots (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    data BLOB NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS runs_pair_time
     ON runs(provider_id, model_id, context_sha256, created_at);
 CREATE INDEX IF NOT EXISTS runs_status ON runs(status);
@@ -102,7 +111,48 @@ class StorageError(RuntimeError):
 
 
 def database_path(library_dir: str | Path) -> Path:
-    return Path(library_dir) / DB_FILENAME
+    """Журнал библиотеки; путь к самому журналу возвращается как есть."""
+    p = Path(library_dir)
+    return p if p.is_file() else p / DB_FILENAME
+
+
+def _unpack(blob: bytes, sha256: str) -> bytes:
+    """Содержимое файла снимка; несовпадение хеша — ошибка."""
+    stream = zlib.decompressobj()
+    try:
+        data = stream.decompress(blob, MAX_SNAPSHOT_BYTES)
+    except zlib.error as e:
+        raise StorageError(f"копия снимка повреждена: {e}") from None
+    if not stream.eof:
+        raise StorageError("копия снимка оборвана или слишком велика")
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise StorageError("копия снимка не сходится с хешем")
+    return data
+
+
+def read_snapshots(path: str | Path) -> list[tuple[str, bytes]]:
+    """Все снимки из журнала. База открывается только для чтения: присланный файл менять нельзя."""
+    out = []
+    try:
+        file = Path(path).resolve()
+        # Без файла -wal с базой никто не работает; immutable не создаёт рядом служебных файлов.
+        mode = "mode=ro" if Path(f"{file}-wal").exists() else "immutable=1"
+        db = sqlite3.connect(f"{file.as_uri()}?{mode}", uri=True)
+        try:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshots'").fetchone():
+                raise StorageError(f"{path}: в журнале нет снимков, только сводки; выполните library pack")
+            for run_id, blob, sha256 in db.execute(
+                    "SELECT s.run_id, s.data, r.file_sha256 FROM snapshots s JOIN runs r ON r.id=s.run_id "
+                    "ORDER BY r.created_at, r.rowid"):
+                try:
+                    out.append((run_id, _unpack(blob, sha256)))
+                except StorageError as e:
+                    log.warning("пропускаю %s из %s: %s", run_id, path, e)
+        finally:
+            db.close()
+    except sqlite3.Error as e:
+        raise StorageError(f"{path}: {e}") from None
+    return out
 
 
 def _coverage(fp: Fingerprint) -> float | None:
@@ -114,14 +164,6 @@ def _coverage(fp: Fingerprint) -> float | None:
         return None
     complete = sum(min(actual.get(k, 0), count) for k, count in planned.items())
     return round(complete / total, 4)
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 class ObservationStore:
@@ -142,7 +184,7 @@ class ObservationStore:
             version = self.conn.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise StorageError(f"{self.path}: версия схемы {version} новее поддерживаемой {SCHEMA_VERSION}")
-            if version == 0:
+            if version < SCHEMA_VERSION:  # версия 2 только добавляет таблицу snapshots
                 self.conn.executescript(SCHEMA)
                 self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         except StorageError:
@@ -213,7 +255,8 @@ class ObservationStore:
         """Привязывает уже сохранённый JSON; digest позволяет позже обнаружить подмену/перемещение."""
         path = Path(file_path).expanduser().resolve()
         try:
-            digest = _file_sha256(path)
+            data = path.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
             summary_json = json.dumps(fp.summary, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
                                       allow_nan=False)
             db = self._db()
@@ -227,10 +270,45 @@ class ObservationStore:
                 )
                 if cur.rowcount != 1:
                     raise StorageError(f"активный прогон {run_id} не найден")
+                db.execute("INSERT INTO snapshots(run_id, data) VALUES (?, ?)", (run_id, zlib.compress(data, 9)))
         except StorageError:
             raise
         except (OSError, sqlite3.Error, TypeError, ValueError) as e:
             raise StorageError(f"не удалось завершить прогон {run_id}: {e}") from None
+
+    def pack(self) -> dict[str, int]:
+        """Добавляет в базу файлы прогонов, записанных до появления таблицы snapshots."""
+        count = {"added": 0, "present": 0, "missing": 0, "changed": 0}
+        try:
+            db = self._db()
+            count["present"] = db.execute("SELECT count(*) FROM snapshots").fetchone()[0]
+            rows = db.execute("SELECT id, file_path, file_sha256 FROM runs WHERE status='complete' "
+                              "AND id NOT IN (SELECT run_id FROM snapshots)").fetchall()
+            for row in rows:
+                # База и файлы могли переехать вместе, поэтому файл ищется и рядом с базой.
+                path = next((p for p in (Path(row["file_path"]), self.path.parent / Path(row["file_path"]).name)
+                             if p.is_file()), None)
+                if path is None:
+                    count["missing"] += 1
+                    continue
+                data = path.read_bytes()
+                if hashlib.sha256(data).hexdigest() != row["file_sha256"]:
+                    count["changed"] += 1
+                    continue
+                with db:
+                    db.execute("INSERT INTO snapshots(run_id, data) VALUES (?, ?)", (row["id"], zlib.compress(data, 9)))
+                count["added"] += 1
+        except (OSError, sqlite3.Error) as e:
+            raise StorageError(f"{self.path}: {e}") from None
+        return count
+
+    def snapshot(self, run_id: str) -> bytes | None:
+        try:
+            row = self._db().execute("SELECT s.data, r.file_sha256 FROM snapshots s JOIN runs r ON r.id=s.run_id "
+                                     "WHERE s.run_id=?", (run_id,)).fetchone()
+        except sqlite3.Error as e:
+            raise StorageError(f"не удалось прочитать снимок {run_id}: {e}") from None
+        return _unpack(row[0], row[1]) if row else None
 
     def fail_run(self, run_id: str, error: BaseException) -> None:
         text = " ".join(f"{type(error).__name__}: {error}".split())[:1000]

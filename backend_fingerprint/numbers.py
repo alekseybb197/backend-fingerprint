@@ -15,14 +15,30 @@ import numpy as np
 
 LOW, HIGH = 1, 355
 MIN_NUMBERS, MIN_SHARE = 80, 0.55
+# В данных dubias за эти границы выходит около 0,1% ответов.
+MAX_MONOTONE, MAX_SAME_STEP, MAX_REPEATED = 0.85, 0.4, 0.5
+ATTEMPTS = 2              # отброшенный ответ запрашивается ещё раз
 EXACT_PROMPTS = 14        # до стольких промптов перебираются все перестановки
 RANDOM_PERMUTATIONS = 20_000
 _TOKEN = re.compile(r"\d+|[^\W\d_]+|:")
 _LIST_INDEX = re.compile(r"(?m)^\s*\d+[.):]\s+(?=\d)")
 
 
-def parse(text: str, count: int) -> list[int] | None:
-    """Самый длинный ряд чисел, не прерванный словами или двоеточием; None, если чисел слишком мало."""
+def _rule_made(values: list[int]) -> str | None:
+    """Счёт подряд, прогрессия или повтор блока: такой ряд описывает правило, а не предпочтения модели."""
+    steps = np.diff(values)
+    if max(np.mean(steps > 0), np.mean(steps < 0)) > MAX_MONOTONE:
+        return "счёт по порядку"
+    if np.unique(steps, return_counts=True)[1].max() > MAX_SAME_STEP * len(steps):
+        return "арифметическая прогрессия"
+    row = np.asarray(values)
+    if any(np.mean(row[lag:] == row[:-lag]) > MAX_REPEATED for lag in range(1, len(row) // 2 + 1)):
+        return "повтор одного блока"
+    return None
+
+
+def parse(text: str, count: int) -> tuple[list[int] | None, str | None]:
+    """Самый длинный ряд чисел, не прерванный словами или двоеточием, либо причина, по которой он не годится."""
     best: list[int] = []
     current: list[int] = []
     for token in _TOKEN.findall(_LIST_INDEX.sub("", text)):
@@ -33,7 +49,10 @@ def parse(text: str, count: int) -> list[int] | None:
         else:
             best, current = max(best, current, key=len), []
     best = max(best, current, key=len)[:count]
-    return best if len(best) >= max(min(MIN_NUMBERS, count), MIN_SHARE * count) else None
+    if len(best) < max(min(MIN_NUMBERS, count), MIN_SHARE * count):
+        return None, f"мало чисел: {len(best)} из {count}"
+    reason = _rule_made(best)
+    return (None, reason) if reason else (best, None)
 
 
 def features(values: list[int]) -> np.ndarray:

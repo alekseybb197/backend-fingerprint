@@ -1,4 +1,4 @@
-"""Поиск порчи в ответах: обрывки чужих ответов, склейка алфавитов, зацикливание.
+"""Поиск порчи в ответах: обрывки чужих ответов, склейка алфавитов, повторы.
 
 Признаки подобраны так, чтобы срабатывать на текст, которого связная генерация почти не даёт.
 Один ответ ничего не доказывает: при temperature=1 случайный токен встречается и у исправного
@@ -34,6 +34,11 @@ _SWITCH = re.compile(rf"\b{_EN}\s+[а-яё]{{3,}}|\b[а-яё]{{3,}}\s+{_EN}\b", 
 _EXOTIC = re.compile(r"[\u0590-\u06ff\u0900-\u0dff\u0e00-\u0e7f\u10a0-\u10ff\u1100-\u11ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _LOOP_WORD = re.compile(r"\b(\w+)(?:[\s,.;]+\1\b){3,}", re.I)
 _LOOP_CHAR = re.compile(r"([^\s\-=_*.#~|])\1{9,}")
+# Слово или фраза до пяти слов повторены подряд: «testing, testing», «own their data, own their data».
+_ECHO = re.compile(r"\b(\w+(?:[ \t]+\w+){0,4})([ \t]*,[ \t]*(?:(?:and|or|и|или)[ \t]+)?|[ \t]+(?:(?:and|or|и|или)[ \t]+)?)\1\b", re.I)
+MIN_ECHO_CHARS = 5
+# Обычные усиления: «smaller and smaller», «again and again», «очень, очень».
+_EMPHASIS = re.compile(r"again|really|never|every|очень|долго|много|снова|\w+er|\w+ее", re.I)
 # Обрывок кода посреди обычного текста: name() {, snake_case.
 _CODE_BIT = re.compile(r"\w\(\)\s*[{;]|[^\W\d_]{2,}_[^\W_]\w*")
 
@@ -45,6 +50,11 @@ def _words(text: str) -> list[str]:
 def _usual(pattern: re.Pattern[str], texts: list[str]) -> bool:
     """Признак встречается у пробы часто — это её свойство (код, иероглифы по заданию), а не порча."""
     return sum(bool(pattern.search(t)) for t in texts) > len(texts) / 5
+
+
+def _echo(text: str) -> bool:
+    return any(len(m[1]) >= MIN_ECHO_CHARS and not m[1].isdigit() and not _EMPHASIS.fullmatch(m[1])
+               for m in _ECHO.finditer(text))
 
 
 def _text_reason(text: str, exotic_expected: bool, code_expected: bool) -> str | None:
@@ -60,6 +70,8 @@ def _text_reason(text: str, exotic_expected: bool, code_expected: bool) -> str |
         return "посторонняя письменность"
     if not code_expected and _CODE_BIT.search(prose):
         return "обрывок кода"
+    if _echo(prose):
+        return "повтор подряд"
     return None
 
 

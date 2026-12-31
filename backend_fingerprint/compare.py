@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from backend_fingerprint import integrity, numbers, stats, template
 from backend_fingerprint.family import SERVER_DEPENDENT, family_name, same_family
-from backend_fingerprint.fingerprint import Fingerprint, Library, utcnow
+from backend_fingerprint.fingerprint import Fingerprint, Library, model_key, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS
 
 Status = Literal["pass", "warn", "fail", "skip"]
@@ -343,13 +343,14 @@ def check_endpoint_metadata(c: Fingerprint, r: Fingerprint) -> CheckResult:
     problems = []
     # Несколько разных model/system_fingerprint внутри одного снимка — признак маршрутизации
     # запросов на разные бэкенды (частичная подмена), независимо от эталона.
-    if len(c_models) > 1:
-        problems.append(f"в одном снимке endpoint вернул {len(c_models)} разных model: {sorted(c_models)}")
+    c_keys, r_keys = {model_key(m) for m in c_models}, {model_key(m) for m in r_models}
+    if len(c_keys) > 1:
+        problems.append(f"в одном снимке endpoint вернул {len(c_keys)} разных model: {sorted(c_models)}")
     if len(c_sf) > 1:
         problems.append(f"в одном снимке {len(c_sf)} разных system_fingerprint")
     same_endpoint = (c.endpoint.base_url == r.endpoint.base_url and c.endpoint.model == r.endpoint.model)
     if same_endpoint:
-        if c_models and r_models and c_models != r_models:
+        if c_keys and r_keys and c_keys != r_keys:
             problems.append(f"model изменился относительно эталона: {sorted(r_models)} → {sorted(c_models)}")
         if c_sf and r_sf and not (c_sf & r_sf):
             problems.append("system_fingerprint изменился относительно эталона")

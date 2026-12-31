@@ -27,6 +27,7 @@ from backend_fingerprint.thinking import (
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
 NUMBERS_TIMEOUT_S = 600.0
+NUMBERS_EXCERPT = 160
 MAX_RESPONSE_DIAGNOSTICS = 50  # структура ответа компактна, но повторы одинаковых ошибок не нужны бесконечно
 # Ответы, которыми endpoint сообщает «параметр не поддерживается», а не временный сбой.
 UNSUPPORTED_STATUSES = {400, 404, 422, 501}
@@ -193,7 +194,7 @@ async def collect(
     raw_tok: dict[str, int] = {}
     raw_tpl: dict[str, int | str] = {}
     usage_zero: list[str] = []
-    numbers_lost: list[str] = []
+    numbers_lost: dict[str, dict[str, Any]] = {}
     # Пустой ответ бывает двух видов. finish_reason=stop без рассуждения — модель сама
     # завершила ответ, это наблюдение. Всё остальное (length, рассуждение без ответа,
     # неизвестная причина) — потеря данных, и в выборку она не попадает.
@@ -367,10 +368,10 @@ async def collect(
     diagnostic_probes = {(kind, p.id): p for name, kind in DIAGNOSTIC_SECTIONS.items()
                          if (section := getattr(suite, name)) for p in section.probes}
 
-    async def run(job: tuple[str, str, list[dict[str, str]], dict[str, Any]]) -> None:
+    async def run(job: tuple[str, str, list[dict[str, str]], dict[str, Any]], attempt: int = 1) -> None:
         kind, pid, messages, params = job
         try:
-            # 300 чисел — это до полутора тысяч токенов, а весь ответ приходит одним куском.
+            # 250 чисел — это больше тысячи токенов, а весь ответ приходит одним куском.
             res = await call(messages, **params, **({"min_timeout_s": NUMBERS_TIMEOUT_S} if kind == "num" else {}))
         except APIError as e:
             if kind == "cap" and e.status in UNSUPPORTED_STATUSES:
@@ -409,11 +410,17 @@ async def collect(
                 fp.samples.setdefault(pid, []).extend(texts)
         elif kind == "num":
             # Ответ хранится числами: обрыв по max_tokens не страшен, если их набралось достаточно.
-            text = choice_text(res.choices[0]) if res.choices else ""
-            if (values := numbers.parse(text, number_counts[pid])) is not None:
+            choice = res.choices[0] if res.choices else {}
+            text = choice_text(choice)
+            values, reason = numbers.parse(text, number_counts[pid])
+            if values is not None:
                 fp.numbers[pid] = values
+                numbers_lost.pop(pid, None)
             else:
-                numbers_lost.append(pid)
+                numbers_lost[pid] = {"reason": reason, "attempts": attempt, "finish_reason": choice.get("finish_reason"),
+                                     "text": " ".join(text.split())[:NUMBERS_EXCERPT]}
+                if attempt < numbers.ATTEMPTS:
+                    await run(job, attempt + 1)
         elif kind == "beh":
             if not res.choices:
                 err(f"beh:{pid}: пустой список choices")
@@ -517,8 +524,11 @@ async def collect(
                        for k, v in sorted(raw_tpl.items())}
     fp.numbers = dict(sorted(fp.numbers.items()))
     if numbers_lost:
-        fp.notices.append(f"num: в {len(numbers_lost)} из {len(number_counts)} ответов мало чисел: "
-                          f"{', '.join(sorted(numbers_lost))}")
+        # Начало ответа сохраняется: иначе не понять, почему модель не справилась с просьбой.
+        fp.collection["numbers_rejected"] = dict(sorted(numbers_lost.items()))
+        why = Counter(x["reason"].split(":")[0] for x in numbers_lost.values())
+        fp.notices.append(f"num: не годятся {len(numbers_lost)} из {len(number_counts)} ответов "
+                          f"({', '.join(f'{r} ×{n}' for r, n in why.most_common())}): {', '.join(sorted(numbers_lost))}")
     if usage_zero:
         fp.collection["usage_zero"] = sorted(usage_zero)
         fp.notices.append(f"провайдер сообщил prompt_tokens=0, пробы отброшены: {', '.join(sorted(usage_zero))}")

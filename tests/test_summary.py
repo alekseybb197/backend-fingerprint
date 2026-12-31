@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from backend_fingerprint import cli, summary
+from backend_fingerprint import cli, summary, template
 from backend_fingerprint.compare import compare
 from backend_fingerprint.fingerprint import EndpointInfo, Fingerprint, LatencyStats
 from conftest import collect_sync
@@ -72,6 +72,16 @@ def test_model_identity_findings():
     assert codes(blank(observed_models={"model-a": 1, "model-b": 1}))["mixed_models"] == "alert"
     assert codes(blank(observed_models={"other": 1}))["renamed_model"] == "warn"
     assert codes(blank(observed_models={"model-a-20261229": 1})) == {}
+    assert codes(blank(observed_models={"qwen/model-a": 58, "model-a": 382})) == {}
+
+
+def test_system_message_added_only_when_missing():
+    fp = blank(tokenizer_baseline=26, template={"sys": -7, "sys_empty": -13, "developer": -7, "dialog": 16})
+    found = {f["code"]: f for f in summary.build(fp)["findings"]}
+    assert found["default_system"]["level"] == "warn" and "около 13 токенов" in found["default_system"]["text"]
+    assert template.default_system_tokens(blank(template={"sys": 6, "sys_empty": 0})) is None
+    assert template.default_system_tokens(blank(template={"sys_empty": template.ERROR})) is None
+    assert template.default_system_tokens(snapshot()) is None
 
 
 def test_provider_that_disables_thinking_itself():

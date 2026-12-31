@@ -105,6 +105,8 @@ def grid(step: float) -> list[dict[str, float]]:
 def test_logit_step():
     assert stats.precision_hint(stats.logit_step(grid(1 / 16))) == "BF16"
     assert stats.precision_hint(stats.logit_step(grid(1 / 128))) == "FP16"
+    torn = [{"\ufffd": -0.0063, **{k: v - 0.0011 for k, v in d.items()}} for d in grid(1 / 16)[:3]]
+    assert stats.precision_hint(stats.logit_step(grid(1 / 16) + torn)) == "BF16"
     assert stats.logit_step(grid(0.0123457)) is None and stats.logit_step(grid(1 / 16)[:2]) is None
 
 

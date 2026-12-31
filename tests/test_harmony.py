@@ -39,7 +39,10 @@ def harmony(weights: str = "oss", *, rejects_none: bool = True, long_effort: boo
         think = (live.randint(4, 30) if effort == "low" else 90) * (100 if long_effort else 1)
         budget = b["max_tokens"] - 3 - think - 5
         r = live if b.get("temperature") else random.Random(prompt)
-        words = [f"{weights}{r.randint(0, 9)}" for _ in range(20)][:max(budget, 0)]
+        words = [f"{weights}{r.randint(0, 9)}"]
+        while len(words) < 20:  # без повторов подряд: они считаются порчей
+            words.append(r.choice([w for n in range(10) if (w := f"{weights}{n}") not in words[-6:]]))
+        words = words[:max(budget, 0)]
         ch = {"index": 0, "finish_reason": "stop" if budget >= 20 else "length",
               "message": {"content": " ".join(words) or None, "reasoning": "думаю"}}
         if b.get("logprobs"):

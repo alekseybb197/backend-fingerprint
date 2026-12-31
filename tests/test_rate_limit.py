@@ -117,6 +117,20 @@ def test_endless_429_stops_by_budget(clock):
     assert clock[0] - 1000 <= 300
 
 
+def test_slow_answer_does_not_spend_the_429_budget(clock):
+    """Запрос висел 600 с и оборвался, затем пришёл обычный 429 с паузой 10 с: пробу терять не за что."""
+    replies = ["hang", 429, 200]
+
+    def handler(req):
+        r = replies.pop(0)
+        if r == "hang":
+            clock[0] += 600
+            raise httpx.ReadTimeout("", request=req)
+        return httpx.Response(r, json={"choices": []}, headers={"retry-after": "10"} if r == 429 else {})
+    one(handler)
+    assert not replies
+
+
 def test_retry_after_formats():
     date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=30), usegmt=True)
     assert ratelimit.retry_after_s({"retry-after": "2"}) == 2

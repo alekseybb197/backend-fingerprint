@@ -178,6 +178,18 @@ def describe(fp: Fingerprint) -> str | None:
     return text
 
 
+def default_system_tokens(fp: Fingerprint) -> int | None:
+    """Размер системного сообщения, которое подставляется, только если своего нет.
+
+    Признак — запрос со своим системным сообщением короче запроса без него. Если так устроен сам
+    известный шаблон (например, Qwen2.5), это не добавка провайдера.
+    """
+    if template_names(fp):
+        return None
+    drops = [-v for p in ("sys_empty", "sys") if isinstance(v := fp.template.get(p), int) and v < 0]
+    return max(drops, default=None)
+
+
 def claimed_template(model: str) -> str | None:
     """Шаблон, который следует из имени модели."""
     name = model.rsplit("/", 1)[-1]

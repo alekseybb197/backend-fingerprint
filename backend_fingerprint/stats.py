@@ -170,7 +170,8 @@ def logit_step(reps: list[dict[str, float]]) -> float | None:
     vLLM считает logits в точности модели: у BF16 соседние значения отстоят на 1/8–1/16, у FP16 —
     на 1/64–1/128 (для величин 8–32). llama.cpp считает в FP32, и сетка не видна.
     """
-    diffs = [max(d.values()) - v for d in reps if d for v in d.values()]
+    # Неполные символы UTF-8 приходят с одинаковым текстом и сложены в одну вероятность: сетки у суммы нет.
+    diffs = [max(d.values()) - v for d in reps if d and not any(t == "" or "\ufffd" in t for t in d) for v in d.values()]
     diffs = [x for x in diffs if 0 < x < 100]
     if len(diffs) < 100:
         return None

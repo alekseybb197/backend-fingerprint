@@ -47,6 +47,23 @@ def test_ordinary_text_is_clean(text):
     assert reasons(p=[text] + ["Ordinary answer."] * 9) == {}
 
 
+@pytest.mark.parametrize("text", [
+    "Automate testing, testing, and deployment", "Make reliability and reliability scale",
+    "Users own their data, own their data, and earn", "Это просто текст или текст",
+])
+def test_word_or_phrase_repeated_in_a_row(text):
+    assert reasons(p=[text] + ["Ordinary answer."] * 9) == {"повтор подряд": 1}
+
+
+@pytest.mark.parametrize("text", [
+    "The room grew smaller and smaller, again and again.", "Очень, очень тихий кот.",
+    "Элендон\n\nЭлендон — это антилопа.", "Continuous integration and continuous deployment",
+    "Automate testing so that automated testing scales", "The dog and the cat and the dog", "12345, 12345",
+])
+def test_ordinary_repeats_are_not_damage(text):
+    assert reasons(p=[text] + ["Ordinary answer."] * 9) == {}
+
+
 def test_fragment_of_another_probe():
     mixed = "After ten years the robot understood reproducible deployments across all environments"
     r = integrity.inspect({"story": STORY + [mixed], "tip": TIPS})

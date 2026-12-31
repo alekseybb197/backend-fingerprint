@@ -12,6 +12,8 @@ import secrets
 import sys
 from pathlib import Path
 
+from pydantic import BaseModel
+
 from backend_fingerprint import __version__, consensus, history, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
@@ -23,7 +25,7 @@ from backend_fingerprint.family import describe_family, family_name, rank_famili
 from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.progress import Display
-from backend_fingerprint.storage import ObservationStore, StorageError, database_path, record_run
+from backend_fingerprint.storage import ObservationStore, StorageError, database_path, read_snapshots, record_run
 from backend_fingerprint.thinking import ThinkingError
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
@@ -103,6 +105,13 @@ def _endpoint_args(a: argparse.Namespace):
         suite.agent = None
     if getattr(a, "no_numbers", False):
         suite.numbers = None
+    if only := getattr(a, "only", None):
+        sections = [n for n in type(suite).model_fields if isinstance(getattr(suite, n), BaseModel)]
+        chosen = {x.strip() for x in only.split(",") if x.strip()}
+        if unknown := sorted(chosen - set(sections)):
+            raise CLIError(f"--only: нет секций {', '.join(unknown)}; есть {', '.join(sections)}")
+        for name in set(sections) - chosen:
+            setattr(suite, name, None)
     base_url, model, api_key, warnings, provider = _resolve_endpoint(a)
     for w in warnings:
         print(f"предупреждение: {w}", file=sys.stderr)
@@ -198,6 +207,39 @@ def _scan(a: argparse.Namespace) -> int:
         return 1
     if a.strict and any(i.report and i.report.verdict == "fail" for i in items):
         return 2
+    return 0
+
+
+def _library_pack(a: argparse.Namespace) -> int:
+    path = database_path(a.library)
+    if not path.is_file():
+        raise CLIError(f"журнала нет: {path}")
+    with ObservationStore(path) as store:
+        n = store.pack()
+    print(f"{path}: добавлено снимков {n['added']}, уже было {n['present']}")
+    if n["missing"] or n["changed"]:
+        print(f"не добавлены: файл не найден — {n['missing']}, изменён после записи — {n['changed']}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _library_unpack(a: argparse.Namespace) -> int:
+    path, out = database_path(a.library), Path(a.directory)
+    if not path.is_file():
+        raise CLIError(f"журнала нет: {path}")
+    out.mkdir(parents=True, exist_ok=True)
+    written = skipped = 0
+    for run_id, data in read_snapshots(path):
+        # id берётся из чужой базы: имя файла не должно вывести за пределы каталога.
+        if run_id.startswith(".") or re.search(r"[/\\:\x00-\x1f]", run_id):
+            raise CLIError(f"недопустимый id снимка: {run_id!r}")
+        target = out / f"{run_id}.json"
+        if target.exists():
+            skipped += 1
+            continue
+        target.write_bytes(data)
+        written += 1
+    print(f"{out}: записано {written}, уже были на месте {skipped}")
     return 0
 
 
@@ -341,12 +383,9 @@ def _history(a: argparse.Namespace) -> int:
     path = database_path(_library_dir(a))
     if not path.is_file():
         raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
-    try:
-        with ObservationStore(path) as store:
-            runs = store.runs(model=a.model, provider=a.provider)
-    except StorageError as e:
-        raise CLIError(f"SQLite-журнал: {e}") from None
-    pairs = history.build(runs, drift=a.drift, limit=a.limit)
+    with ObservationStore(path) as store:
+        pairs = history.build(store.runs(model=a.model, provider=a.provider), drift=a.drift, limit=a.limit,
+                              stored=store.snapshot)
     if a.json:
         print(json.dumps(pairs, ensure_ascii=False, indent=2))
     elif not pairs:
@@ -462,7 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def lib_arg(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--library", default=None,
-                        help="каталог библиотеки отпечатков (по умолчанию $BACKEND_FINGERPRINT_LIBRARY или <корень настроек>/fingerprints)")
+                        help="каталог библиотеки отпечатков или файл observations.sqlite3 (по умолчанию $BACKEND_FINGERPRINT_LIBRARY или <корень настроек>/fingerprints)")
         root_arg(sp)
 
     def root_arg(sp: argparse.ArgumentParser) -> None:
@@ -495,6 +534,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
     c.add_argument("--no-agent", action="store_true", help="не проверять работу с инструментами")
     c.add_argument("--no-numbers", action="store_true", help="не снимать числовую пробу")
+    c.add_argument("--only", help="снять только эти секции набора через запятую, например numbers")
     c.add_argument("--no-recheck", action="store_true",
                    help="не переснимать с concurrency=1, если ответы испорчены (порча всё равно отмечается)")
     c.add_argument("--out", help="файл или каталог (по умолчанию <корень настроек>/fingerprints/<id>.json)")
@@ -580,6 +620,11 @@ def build_parser() -> argparse.ArgumentParser:
     ll = lsub.add_parser("list", help="список отпечатков")
     ll.add_argument("--json", action="store_true")
     lib_arg(ll)
+    lp = lsub.add_parser("pack", help="добавить в SQLite-журнал снимки, записанные старыми версиями")
+    lib_arg(lp)
+    lu = lsub.add_parser("unpack", help="выгрузить снимки из SQLite-журнала в файлы JSON")
+    lu.add_argument("directory", help="каталог для файлов; существующие не перезаписываются")
+    lib_arg(lu)
     lm = lsub.add_parser("match", help="ближайшие отпечатки к заданному")
     lm.add_argument("candidate", help="файл, id или label")
     lm.add_argument("--top", type=int, default=5)
@@ -621,6 +666,8 @@ def main(argv: list[str] | None = None) -> int:
     if not a.verbose:  # httpx логирует каждый запрос — на сотнях проб это шум
         logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
+        if a.cmd in ("collect", "scan") and Path(a.library).is_file():
+            raise CLIError(f"--library для сбора должен быть каталогом, а это файл: {a.library}")
         if a.cmd == "collect":
             return asyncio.run(_collect(a))
         if a.cmd == "stability":
@@ -646,6 +693,10 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "library":
             if a.lcmd == "list":
                 return _library_list(a)
+            if a.lcmd == "pack":
+                return _library_pack(a)
+            if a.lcmd == "unpack":
+                return _library_unpack(a)
             if a.lcmd == "match":
                 return _match(a)
             if a.lcmd == "matrix":
@@ -654,7 +705,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "suites":
             return _suites(a)
         return _backends_list(a) if a.bcmd == "list" else _backends_check(a)
-    except (CLIError, ThinkingError, APIError) as e:
+    except (CLIError, ThinkingError, APIError, StorageError) as e:
         print(f"ошибка: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
