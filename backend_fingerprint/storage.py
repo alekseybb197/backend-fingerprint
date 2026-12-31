@@ -107,7 +107,7 @@ def database_path(library_dir: str | Path) -> Path:
 
 def _coverage(fp: Fingerprint) -> float | None:
     actual = {"tok": len(fp.tokenizer_deltas), "lp": len(fp.logprobs),
-              "smp": len(fp.samples), "beh": len(fp.behavior), "tpl": len(fp.template)}
+              "smp": len(fp.samples), "beh": len(fp.behavior), "tpl": len(fp.template), "num": len(fp.numbers)}
     planned = {k: v for k, v in fp.planned_probes.items() if v > 0}
     total = sum(planned.values())
     if not total:

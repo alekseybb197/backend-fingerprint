@@ -12,7 +12,7 @@ import secrets
 import sys
 from pathlib import Path
 
-from backend_fingerprint import __version__, history, stats, summary, template
+from backend_fingerprint import __version__, consensus, history, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -104,6 +104,8 @@ def _endpoint_args(a: argparse.Namespace):
         raise CLIError("--extra-body должен быть JSON-объектом")
     if getattr(a, "no_agent", False):
         suite.agent = None
+    if getattr(a, "no_numbers", False):
+        suite.numbers = None
     base_url, model, api_key, warnings, provider = _resolve_endpoint(a)
     for w in warnings:
         print(f"предупреждение: {w}", file=sys.stderr)
@@ -243,7 +245,7 @@ async def _stability(a: argparse.Namespace) -> int:
     if not 2 <= a.runs <= 50 or not 0 <= a.threshold <= 1:
         raise CLIError("--runs: от 2 до 50; --threshold: от 0 до 1")
     suite, base_url, model, api_key, extra, _provider = _endpoint_args(a)
-    suite.latency = suite.agent = None
+    suite.latency = suite.agent = suite.numbers = None
     if not any((suite.tokenizer, suite.logprobs, suite.sampling)):
         raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
     async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
@@ -278,7 +280,7 @@ def _fingerprint_show(a: argparse.Namespace) -> int:
     result = {"summary": overview} | fp.model_dump(include={"id", "label", "schema_version", "trusted", "created_at", "endpoint",
                                     "capabilities", "planned_probes", "collection", "errors", "notices"})
     result["probe_counts"] = {"tok": len(fp.tokenizer_deltas), "lp": len(fp.logprobs),
-                              "smp": len(fp.samples), "beh": len(fp.behavior), "lat": len(fp.latency.ttft_ms),
+                              "smp": len(fp.samples), "num": len(fp.numbers), "beh": len(fp.behavior), "lat": len(fp.latency.ttft_ms),
                               **{kind: len(values) for kind, values in fp.diagnostics.items()}}
     if a.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -348,6 +350,24 @@ def _history(a: argparse.Namespace) -> int:
     else:
         print(history.render_overview(pairs))
     return 0
+
+
+def _consensus(a: argparse.Namespace) -> int:
+    if bool(a.refs) == bool(a.model):
+        raise CLIError("укажите либо снимки, либо --model")
+    if a.refs:
+        fps = list({fp.id: fp for fp in (_load_fp(ref, a.library) for ref in a.refs)}.values())
+    else:
+        want = [m.casefold() for m in a.model]
+        fps = [fp for fp in Library.load_dir(a.library).items.values()
+               if any(m in fp.endpoint.model.casefold() or m in fp.label.casefold() for m in want)]
+        if not a.all:
+            fps = consensus.latest(fps)
+    if len(fps) < 2:
+        raise CLIError(f"подходящих снимков: {len(fps)}; для согласия нужно не меньше {consensus.MIN_GROUP}")
+    result = consensus.analyze(fps, _thresholds(a.thresholds))
+    print(json.dumps(result, ensure_ascii=False, indent=2) if a.json else consensus.render(result))
+    return 0 if result["status"] == "found" else EXIT["inconclusive"]
 
 
 def _suites(_: argparse.Namespace) -> int:
@@ -467,6 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--label", required=True, help="метка модели")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
     c.add_argument("--no-agent", action="store_true", help="не проверять работу с инструментами")
+    c.add_argument("--no-numbers", action="store_true", help="не снимать числовую пробу")
     c.add_argument("--no-recheck", action="store_true",
                    help="не переснимать с concurrency=1, если ответы испорчены (порча всё равно отмечается)")
     c.add_argument("--out", help="файл или каталог (по умолчанию <корень настроек>/fingerprints/<id>.json)")
@@ -508,6 +529,14 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--top", type=int, default=3)
     tp.add_argument("--json", action="store_true")
     lib_arg(tp)
+
+    cs = sub.add_parser("consensus", help="согласны ли между собой снимки одной модели (доверенный эталон не нужен)")
+    cs.add_argument("refs", nargs="*", help="файлы, id или label; либо --model")
+    cs.add_argument("--model", action="append", help="часть имени модели или метки в библиотеке; можно повторять")
+    cs.add_argument("--all", action="store_true", help="учитывать все снимки, а не последний у каждого провайдера")
+    cs.add_argument("--thresholds", help="YAML с порогами")
+    cs.add_argument("--json", action="store_true")
+    lib_arg(cs)
 
     h = sub.add_parser("history", help="история прогонов по парам «провайдер + модель» из SQLite-журнала")
     h.add_argument("model", nargs="?", help="часть имени модели или метки; без неё — обзор всех пар")
@@ -595,6 +624,8 @@ def main(argv: list[str] | None = None) -> int:
             return _fingerprint_show(a)
         if a.cmd == "family":
             return _family(a)
+        if a.cmd == "consensus":
+            return _consensus(a)
         if a.cmd == "history":
             return _history(a)
         if a.cmd == "template":

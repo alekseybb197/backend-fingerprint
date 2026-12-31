@@ -14,7 +14,7 @@ from collections import Counter
 from statistics import median
 from typing import Any
 
-from backend_fingerprint import agent, integrity, summary, template
+from backend_fingerprint import agent, integrity, numbers, summary, template
 from backend_fingerprint.client import APIError, ChatClient, ChatResult, choice_text, sanitize_url
 from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointInfo, new_fingerprint_id, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
@@ -25,6 +25,7 @@ from backend_fingerprint.thinking import (
 
 log = logging.getLogger(__name__)
 MAX_ERRORS_KEPT = 200
+NUMBERS_TIMEOUT_S = 600.0
 MAX_RESPONSE_DIAGNOSTICS = 50  # структура ответа компактна, но повторы одинаковых ошибок не нужны бесконечно
 # Ответы, которыми endpoint сообщает «параметр не поддерживается», а не временный сбой.
 UNSUPPORTED_STATUSES = {400, 404, 422, 501}
@@ -188,6 +189,7 @@ async def collect(
     raw_tok: dict[str, int] = {}
     raw_tpl: dict[str, int | str] = {}
     usage_zero: list[str] = []
+    numbers_lost: list[str] = []
     # Пустой ответ бывает двух видов. finish_reason=stop без рассуждения — модель сама
     # завершила ответ, это наблюдение. Всё остальное (length, рассуждение без ответа,
     # неизвестная причина) — потеря данных, и в выборку она не попадает.
@@ -302,6 +304,7 @@ async def collect(
         **({"tpl": len(suite.template.probes)} if suite.template else {}),
         "lp": len(suite.logprobs.probes) if suite.logprobs and fp.capabilities["logprobs"] else 0,
         "smp": len(suite.sampling.probes) if suite.sampling else 0,
+        **({"num": len(suite.numbers.probes)} if suite.numbers else {}),
         "beh": len(suite.behavior.probes) if suite.behavior else 0,
     }
 
@@ -328,6 +331,13 @@ async def collect(
                 jobs.append(("smp", p.id, suite.messages(p.prompt), {**sp, "n": s.n}))
             else:
                 jobs.extend(("smp", p.id, suite.messages(p.prompt), sp) for _ in range(s.n))
+    number_counts: dict[str, int] = {}
+    if suite.numbers:
+        np_ = {"max_tokens": suite.numbers.max_tokens + headroom, "temperature": suite.numbers.temperature,
+               "top_p": suite.numbers.top_p}
+        for p in suite.numbers.probes:
+            number_counts[p.id] = p.count
+            jobs.append(("num", p.id, suite.messages(p.prompt), np_))
     if suite.logprobs:
         fp.collection["logprob_repeats"] = suite.logprobs.repeats
     if suite.behavior:
@@ -355,7 +365,8 @@ async def collect(
     async def run(job: tuple[str, str, list[dict[str, str]], dict[str, Any]]) -> None:
         kind, pid, messages, params = job
         try:
-            res = await call(messages, **params)
+            # 300 чисел — это до полутора тысяч токенов, а весь ответ приходит одним куском.
+            res = await call(messages, **params, **({"min_timeout_s": NUMBERS_TIMEOUT_S} if kind == "num" else {}))
         except APIError as e:
             if kind == "cap" and e.status in UNSUPPORTED_STATUSES:
                 fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append("не поддерживается")
@@ -391,6 +402,13 @@ async def collect(
                 return
             if texts := keep_texts(kind, pid, res.choices):
                 fp.samples.setdefault(pid, []).extend(texts)
+        elif kind == "num":
+            # Ответ хранится числами: обрыв по max_tokens не страшен, если их набралось достаточно.
+            text = choice_text(res.choices[0]) if res.choices else ""
+            if (values := numbers.parse(text, number_counts[pid])) is not None:
+                fp.numbers[pid] = values
+            else:
+                numbers_lost.append(pid)
         elif kind == "beh":
             if not res.choices:
                 err(f"beh:{pid}: пустой список choices")
@@ -479,6 +497,10 @@ async def collect(
         fp.tokenizer_deltas = {k: v - fp.tokenizer_baseline for k, v in sorted(raw_tok.items())}
         fp.template = {k: v if v == template.ERROR else v - fp.tokenizer_baseline
                        for k, v in sorted(raw_tpl.items())}
+    fp.numbers = dict(sorted(fp.numbers.items()))
+    if numbers_lost:
+        fp.notices.append(f"num: в {len(numbers_lost)} из {len(number_counts)} ответов мало чисел: "
+                          f"{', '.join(sorted(numbers_lost))}")
     if usage_zero:
         fp.collection["usage_zero"] = sorted(usage_zero)
         fp.notices.append(f"провайдер сообщил prompt_tokens=0, пробы отброшены: {', '.join(sorted(usage_zero))}")
@@ -523,6 +545,7 @@ async def collect(
         {f"tok:{k}" for k in fp.tokenizer_deltas}
         | ({"base:baseline"} if fp.tokenizer_baseline is not None else set())
         | {f"tpl:{k}" for k in fp.template}
+        | {f"num:{k}" for k in fp.numbers}
         | {f"lp:{k}" for k in fp.logprobs}
         | {f"smp:{k}" for k in fp.samples}
         | {f"beh:{k}" for k in fp.behavior}

@@ -73,7 +73,7 @@ def _drift(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     if isinstance(a, str) or isinstance(b, str):
         return {"verdict": None, "text": a if isinstance(a, str) else b}
     rep = compare(b, a)
-    failed = [c.name for c in rep.checks if c.status == "fail"]
+    failed = [c.name for c in rep.checks if c.status == "fail" or (c.name, c.status) == ("numbers", "warn")]
     text = RELATION_TEXT[rep.relation] + (f"; не прошли: {', '.join(failed)}" if failed else "")
     return {"verdict": rep.verdict, "text": text}
 

@@ -223,15 +223,17 @@ class ChatClient:
             self.gate.success()
             return result
 
-    async def chat(self, messages: list[dict[str, Any]], **params: Any) -> ChatResult:
+    async def chat(self, messages: list[dict[str, Any]], *, min_timeout_s: float = 0.0, **params: Any) -> ChatResult:
+        """min_timeout_s — нижняя граница таймаута для заведомо длинных ответов."""
         body = self._body(messages, params)
-        return await self._with_retries(lambda: self._chat_once(body))
+        timeout = max(self.timeout_s, min_timeout_s)
+        return await self._with_retries(lambda: self._chat_once(body, timeout))
 
-    async def _chat_once(self, body: dict[str, Any]) -> ChatResult:
+    async def _chat_once(self, body: dict[str, Any], timeout: float) -> ChatResult:
         url = f"{self.base_url}/chat/completions"
         t0 = time.perf_counter()
         try:
-            r = await self._http.post(url, json=body, headers=self._headers(), timeout=self.timeout_s)
+            r = await self._http.post(url, json=body, headers=self._headers(), timeout=timeout)
         except httpx.TransportError as e:
             raise APIError(None, f"transport error: {type(e).__name__}", transport=True) from None
         dt = time.perf_counter() - t0

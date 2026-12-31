@@ -113,6 +113,15 @@ def fake_transport(seed: int = 0) -> httpx.MockTransport:
             events.append("data: [DONE]\n\n")
             return httpx.Response(200, text="".join(events), headers={"content-type": "text/event-stream"})
 
+        if "355" in prompt:  # числовая проба: у каждой модели свои любимые числа, у «квантизации» — чуть другие
+            weights = np.random.default_rng(_h("numbers", m["seed"])).gamma(0.6, size=355)
+            if m["quant"]:
+                weights = weights * np.exp(np.random.default_rng(_h("nq", m["seed"])).normal(0, m["quant"], 355))
+            text = ", ".join(map(str, live.choice(355, 300, p=weights / weights.sum()) + 1))
+            return httpx.Response(200, json={"model": body["model"], "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": pt, "completion_tokens": 900, "total_tokens": pt + 900}})
+
         choices, ct = [], 0
         for i in range(int(body.get("n", 1))):
             toks, first_lp = generate(m, prompt, temp, max_t, top_k)

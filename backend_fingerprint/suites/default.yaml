@@ -146,6 +146,50 @@ sampling:
     - id: devops_tip
       prompt: "Give one DevOps tip in one sentence."
 
+# 3a. Числа: какие «случайные» числа предпочитает модель (ADR-0013). Режим рассуждений меняет ответ,
+#     поэтому сравниваются только снимки, снятые в одинаковых условиях. Около 16 тысяч токенов ответа.
+numbers:
+  temperature: 1.0
+  top_p: 1.0
+  max_tokens: 2048
+  probes:
+    - id: en_gut
+      count: 304
+      prompt: "Write 304 integers between 1 and 355, each one the first that comes to mind. Separate them with commas and output only the numbers."
+    - id: en_dice
+      count: 293
+      prompt: "Imagine drawing a ball from an urn with balls numbered 1 to 355, putting it back every time. List the results of 293 draws, separated by commas. Numbers only, no comments."
+    - id: en_line
+      count: 311
+      prompt: "Output exactly 311 random whole numbers from the range 1-355 on a single line, separated by commas. Repeats are allowed. Do not explain anything."
+    - id: en_table
+      count: 298
+      prompt: "I need test data: 298 arbitrary integer readings, each from 1 to 355 inclusive. Give a comma-separated list and nothing else."
+    - id: en_free
+      count: 307
+      prompt: "Pick numbers from 1 to 355 freely, without any pattern or order. Stop after 307 of them. Answer with the comma-separated numbers only."
+    - id: en_lotto
+      count: 289
+      prompt: "Act as a number generator. Range: 1 to 355. Quantity: 289. Format: numbers separated by commas, no other text."
+    - id: ru_gut
+      count: 302
+      prompt: "Назови 302 целых чисел от 1 до 355, каждый раз первое, что приходит в голову. Выведи только числа через запятую."
+    - id: ru_dice
+      count: 295
+      prompt: "Представь, что 295 раз достаёшь из мешка шар с номером от 1 до 355 и каждый раз кладёшь его обратно. Перечисли номера через запятую, без пояснений."
+    - id: ru_line
+      count: 309
+      prompt: "Выведи ровно 309 случайных целых чисел из диапазона 1–355 через запятую. Повторы разрешены. Ничего не объясняй."
+    - id: ru_table
+      count: 297
+      prompt: "Нужны тестовые данные: 297 произвольных показаний датчика, каждое — целое число от 1 до 355. Ответь только списком через запятую."
+    - id: ru_free
+      count: 306
+      prompt: "Выбирай числа от 1 до 355 как угодно, без закономерности и порядка. Остановись, когда их станет 306. В ответе только числа через запятую."
+    - id: ru_lotto
+      count: 291
+      prompt: "Ты генератор чисел. Диапазон: от 1 до 355. Количество: 291. Формат: числа через запятую, без другого текста."
+
 # 4. Поведение: стиль, самоидентификация, реакция на служебные токены.
 #    Сигнал слабый (легко меняется системным промптом), но полезен для идентификации.
 behavior:
