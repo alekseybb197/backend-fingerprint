@@ -15,6 +15,7 @@ from backend_fingerprint.collector import NUMBERS_TIMEOUT_S, collect
 from backend_fingerprint.compare import compare
 from backend_fingerprint.fingerprint import Fingerprint
 from backend_fingerprint.probes import NumberProbe, Suite, load_suite
+from backend_fingerprint.thinking import ThinkingError
 from conftest import SMALL_SUITE, collect_sync, fake_http
 from fake_provider import fake_transport
 
@@ -140,7 +141,7 @@ def test_compare_is_symmetric_and_handles_edge_cases():
 
 def test_default_suite_probes_state_their_count():
     probes = load_suite("default").numbers.probes
-    assert len(probes) == 12 and all("355" in p.prompt and "JSON" in p.prompt for p in probes)
+    assert len(probes) == 18 and all("355" in p.prompt and "JSON" in p.prompt for p in probes)
     assert all("Do not" in p.prompt or "do not" in p.prompt or "Не считай" in p.prompt for p in probes)
     with pytest.raises(ValidationError):
         NumberProbe(id="x", count=300, prompt="Назови 200 чисел")
@@ -269,7 +270,69 @@ def test_cli_collects_only_chosen_sections(tmp_path, monkeypatch, capsys):
     base = ["collect", "--base-url", "http://x/v1", "--model", "alpha", "--label", "x", "--library", str(tmp_path), "-q"]
     assert cli.main([*base, "--only", "numbers"]) == 0
     fp = Fingerprint.load(next(tmp_path.glob("*.json")))
-    assert len(fp.numbers) == 12 and not fp.samples and not fp.logprobs and not fp.agent
+    assert len(fp.numbers) == 18 and not fp.samples and not fp.logprobs and not fp.agent
     capsys.readouterr()
     assert cli.main([*base, "--only", "числа"]) == 1
     assert "есть tokenizer" in capsys.readouterr().err
+
+
+# --- рассуждение вместо чисел ---------------------------------------------
+
+def moody(obeys: bool):
+    """Как pvapi 31.12.2026: на простой вопрос отвечает сразу, а на просьбу о числах рассуждает до конца лимита."""
+    real, seen = fake_transport(3), {"numbers": 0}
+
+    def handler(req):
+        body = json.loads(req.content)
+        off = obeys and body.get("enable_thinking") is False
+        if "355" not in body["messages"][-1]["content"]:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "391"}, "finish_reason": "stop"}], "usage": {}})
+        seen["numbers"] += body["max_tokens"] > 512
+        if off:
+            return real.handler(httpx.Request("POST", "http://x", json={**body, "model": "alpha"}))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "", "reasoning": "думаю"},
+                                                      "finish_reason": "length"}], "usage": {}})
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), seen
+
+
+def gather(http, thinking):
+    async def go():
+        async with ChatClient("http://x/v1", "alpha", http=http, own_http=True) as c:
+            return await collect(c, Suite.model_validate({"name": "n", "numbers": SUITE.numbers.model_dump()}),
+                                 label="t", thinking=thinking)
+    return asyncio.run(go())
+
+
+def test_thinking_only_on_harder_task_is_noticed_and_disabled():
+    http, seen = moody(obeys=True)
+    fp = gather(http, "auto")
+    assert fp.collection["thinking_via"] == "enable_thinking" and len(fp.numbers) == 12 and seen["numbers"] == 12
+
+
+def test_thinking_that_cannot_be_disabled_is_an_error_in_off_mode():
+    with pytest.raises(ThinkingError):
+        gather(moody(obeys=False)[0], "off")
+
+
+def test_reasoning_instead_of_numbers_is_reported(monkeypatch):
+    """Предварительная проверка ничего не заметила, но рассуждения появились в самих пробах."""
+    async def missed(_client):
+        return "не требуется"
+    monkeypatch.setattr("backend_fingerprint.collector.disable_thinking", missed)
+    http, seen = moody(obeys=False)
+    fp = gather(http, "auto")
+    assert seen["numbers"] == 24 and fp.numbers == {}  # две попытки, а не четыре
+    assert {x["reason"] for x in fp.collection["numbers_rejected"].values()} == {"рассуждение вместо ответа"}
+    assert fp.collection["reasoning_share"] == 1.0 and any("рассуждения отключены, но" in e for e in fp.errors)
+    codes = {f["code"] for f in fp.summary["findings"]}
+    assert {"thinking_leaks", "numbers_lost"} <= codes and "встретились в 100%" in fp.summary["thinking"]["text"]
+
+
+def test_few_common_answers_can_show_difference_but_not_sameness(snapshots):
+    few = pick(snapshots, "abx")
+    for fp in few:
+        fp.numbers = {k: v for k, v in fp.numbers.items() if k not in ("n0", "n1", "n2")}
+    same = check(compare(few[0], few[1]), "numbers")
+    assert same.status == "skip" and same.metrics["prompts"] == 9 and "этого мало" in same.detail
+    assert check(compare(few[0], few[2]), "numbers").status == "warn"
+    assert consensus.analyze(few)["status"] == "too_few"

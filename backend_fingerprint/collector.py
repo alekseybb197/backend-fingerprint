@@ -20,8 +20,8 @@ from backend_fingerprint.fingerprint import BLANK_POLICY, Fingerprint, EndpointI
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS, Suite, bound_hash
 from backend_fingerprint.progress import Tracker
 from backend_fingerprint.thinking import (
-    REASONING_HEADROOM, ThinkingError, ThinkingMode, choice_thinks, disable_thinking, limit_thinking,
-    user_controls_thinking,
+    REASONING_HEADROOM, ThinkingError, ThinkingMode, choice_thinks, disable_thinking, hidden_reasoning,
+    limit_thinking, user_controls_thinking,
 )
 
 log = logging.getLogger(__name__)
@@ -369,6 +369,7 @@ async def collect(
                          if (section := getattr(suite, name)) for p in section.probes}
 
     async def run(job: tuple[str, str, list[dict[str, str]], dict[str, Any]], attempt: int = 1) -> None:
+        nonlocal reasoning_seen
         kind, pid, messages, params = job
         try:
             # 250 чисел — это больше тысячи токенов, а весь ответ приходит одним куском.
@@ -413,13 +414,18 @@ async def collect(
             choice = res.choices[0] if res.choices else {}
             text = choice_text(choice)
             values, reason = numbers.parse(text, number_counts[pid])
+            totals[f"num:{pid}"] += 1
+            thought = hidden_reasoning(choice)
+            reasoning_seen += thought
+            if thought and thinking == "off":  # с рассуждением модель называет другие числа
+                values, reason = None, "рассуждение вместо ответа" if not text.strip() else "ответ с рассуждением"
             if values is not None:
                 fp.numbers[pid] = values
                 numbers_lost.pop(pid, None)
             else:
                 numbers_lost[pid] = {"reason": reason, "attempts": attempt, "finish_reason": choice.get("finish_reason"),
                                      "text": " ".join(text.split())[:NUMBERS_EXCERPT]}
-                if attempt < numbers.ATTEMPTS:
+                if attempt < (numbers.THOUGHT_ATTEMPTS if thought else numbers.ATTEMPTS):
                     await run(job, attempt + 1)
         elif kind == "beh":
             if not res.choices:

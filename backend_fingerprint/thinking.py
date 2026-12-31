@@ -17,6 +17,9 @@ ThinkingMode = Annotated[Literal["auto", "off", "minimal", "as-is"], BeforeValid
 REJECTED = {400, 404, 422, 501}
 PREFLIGHT_PROMPT = "What is 17 * 23? Answer with the number only."
 PREFLIGHT_MAX_TOKENS = 512
+# Простой вопрос модель может решить без рассуждения, а на задание посложнее включить его.
+PREFLIGHT_TASK = ("Choose 20 unrelated whole numbers from 1 to 355, with no order and no pattern. "
+                  "Return only one JSON array of integers.")
 # В режиме minimal рассуждение расходует тот же max_tokens, что и ответ, поэтому пробам
 # добавляется запас. Он входит в контекст сравнения: менять — значит переснимать эталоны.
 REASONING_HEADROOM = 1024
@@ -58,6 +61,11 @@ def choice_thinks(choice: dict[str, Any]) -> bool:
     return bool(reasoning_text(choice.get("message") or {})) or "<think>" in text or "</think>" in text
 
 
+def hidden_reasoning(choice: dict[str, Any]) -> bool:
+    """Рассуждение видно или, судя по пустому ответу, оборванному по длине, заняло весь max_tokens."""
+    return choice_thinks(choice) or (choice.get("finish_reason") == "length" and not choice_text(choice).strip())
+
+
 def _preflight_thinks(result: ChatResult) -> bool:
     if not result.choices:
         raise ThinkingError("проверка рассуждений: endpoint вернул пустой список choices")
@@ -67,6 +75,18 @@ def _preflight_thinks(result: ChatResult) -> bool:
     # без reasoning parser отдаёт его обычным текстом в content.
     return (choice_thinks(choice) or bool(details.get("reasoning_tokens"))
             or choice.get("finish_reason") == "length" or not choice_text(choice).strip())
+
+
+async def _thinks(client: ChatClient) -> bool:
+    """Рассуждает ли модель хотя бы на одном из двух заданий."""
+    params = {"max_tokens": PREFLIGHT_MAX_TOKENS, "temperature": 0}
+    if _preflight_thinks(await client.chat([{"role": "user", "content": PREFLIGHT_PROMPT}], **params)):
+        return True
+    result = await client.chat([{"role": "user", "content": PREFLIGHT_TASK}], **params)
+    choice = result.choices[0] if result.choices else {}
+    details = result.usage.get("completion_tokens_details") or {}
+    # Длинный ответ здесь ещё не рассуждение: слабая модель может писать числа без остановки.
+    return bool(choice) and (hidden_reasoning(choice) or bool(details.get("reasoning_tokens")))
 
 
 def _merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -79,22 +99,20 @@ def _merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
 async def disable_thinking(client: ChatClient) -> str:
     """Подбирает способ и записывает его в client.extra_body. Возвращает имя способа."""
     original = client.extra_body
-    messages = [{"role": "user", "content": PREFLIGHT_PROMPT}]
-    params = {"max_tokens": PREFLIGHT_MAX_TOKENS, "temperature": 0}
-    if not _preflight_thinks(await client.chat(messages, **params)):
+    if not await _thinks(client):
         return "не требуется"
     tried = []
     for name, patch in DIALECTS.items():
         client.extra_body = _merge(original, patch)
         try:
-            result = await client.chat(messages, **params)
+            thinks = await _thinks(client)
         except APIError as e:
             if e.status not in REJECTED:
                 client.extra_body = original
                 raise
             tried.append(f"{name}: HTTP {e.status}")
             continue
-        if not _preflight_thinks(result):
+        if not thinks:
             return name
         tried.append(f"{name}: без эффекта")
     client.extra_body = original

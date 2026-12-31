@@ -25,6 +25,9 @@ _TOKEN = re.compile(r"\d+|[^\W\d_]+|:")
 _LIST_INDEX = re.compile(r"(?m)^\s*\d+[.):]\s+(?=\d)")
 
 
+THOUGHT_ATTEMPTS = 2      # рассуждение вместо чисел стоит всего max_tokens, поэтому попыток меньше
+
+
 def _rule_made(values: list[int]) -> str | None:
     """Счёт подряд, прогрессия или повтор блока: такой ряд описывает правило, а не предпочтения модели."""
     steps = np.diff(values)
