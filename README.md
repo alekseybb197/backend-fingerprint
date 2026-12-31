@@ -204,6 +204,15 @@ backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 схеме, текстовый ReAct. Отдельно видно, виноват ли сервер (не принимает `tools`, не разбирает вызов) или модель.
 Это проверка пригодности, а не рейтинг (ADR-0010). Отключить: `--no-agent`.
 
+### 3d. История провайдера
+
+```bash
+./venv/bin/python -m backend_fingerprint history                                # обзор пар «провайдер + модель»
+./venv/bin/python -m backend_fingerprint history qwen3.6 --provider pvapi --drift
+```
+
+Показывает, что изменилось между прогонами одной модели у одного провайдера (ADR-0012).
+
 ### 4. Стабильность и дополнительная диагностика
 
 ```bash

@@ -12,7 +12,7 @@ import secrets
 import sys
 from pathlib import Path
 
-from backend_fingerprint import __version__, stats, summary, template
+from backend_fingerprint import __version__, history, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -22,7 +22,7 @@ from backend_fingerprint.compare import Thresholds, compare, identify, render_re
 from backend_fingerprint.family import describe_family, family_name, rank_families
 from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
-from backend_fingerprint.storage import ObservationStore, StorageError, database_path
+from backend_fingerprint.storage import ObservationStore, StorageError, database_path, record_run
 from backend_fingerprint.thinking import ThinkingError
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
@@ -114,32 +114,22 @@ async def _collect(a: argparse.Namespace) -> int:
     suite, base_url, model, api_key, extra, provider = _endpoint_args(a)
     db_path = database_path(_library_dir(a))
     run_id = new_fingerprint_id(a.label)
-    try:
-        with ObservationStore(db_path) as store:
-            store.start_run(run_id, provider=provider, base_url=base_url, model=model,
-                            requested_model=a.model, label=a.label, trusted=a.trusted,
-                            suite_sha256=suite.sha256())
-            try:
-                async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
-                                      rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
-                    fp = await collect(client, suite, label=a.label, trusted=a.trusted,
-                                       concurrency=a.concurrency, thinking=a.thinking,
-                                       recheck=not a.no_recheck, run_id=run_id)
-                out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
-                if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
-                    out = out / f"{fp.id}.json"
-                fp.save(out)
-                store.complete_run(run_id, fp, out)
-            except BaseException as e:
-                try:
-                    store.fail_run(run_id, e)
-                except StorageError:
-                    pass  # не заменяем исходную ошибку сбора ошибкой журнала
-                raise
-    except StorageError as e:
-        raise CLIError(f"SQLite-журнал: {e}") from None
+    with record_run(db_path, run_id, warn=lambda text: print(f"предупреждение: {text}", file=sys.stderr),
+                    provider=provider, base_url=base_url, model=model, requested_model=a.model, label=a.label,
+                    trusted=a.trusted, suite_sha256=suite.sha256()) as record:
+        async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
+                              rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
+            fp = await collect(client, suite, label=a.label, trusted=a.trusted,
+                               concurrency=a.concurrency, thinking=a.thinking,
+                               recheck=not a.no_recheck, run_id=run_id)
+        out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
+        if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
+            out = out / f"{fp.id}.json"
+        fp.save(out)
+        record.complete(fp, out)
     print(f"отпечаток: {out}")
-    print(f"журнал SQLite: {db_path}")
+    if record.recorded:
+        print(f"журнал SQLite: {db_path}")
     print(f"  logprobs={fp.capabilities.get('logprobs')} tok={len(fp.tokenizer_deltas)} "
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
@@ -339,6 +329,27 @@ def _template(a: argparse.Namespace) -> int:
     return 0
 
 
+def _history(a: argparse.Namespace) -> int:
+    path = database_path(_library_dir(a))
+    if not path.is_file():
+        raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
+    try:
+        with ObservationStore(path) as store:
+            runs = store.runs(model=a.model, provider=a.provider)
+    except StorageError as e:
+        raise CLIError(f"SQLite-журнал: {e}") from None
+    pairs = history.build(runs, drift=a.drift, limit=a.limit)
+    if a.json:
+        print(json.dumps(pairs, ensure_ascii=False, indent=2))
+    elif not pairs:
+        print("подходящих прогонов в журнале нет")
+    elif a.model or a.provider or a.drift:
+        print("\n\n".join(history.render_pair(p) for p in pairs))
+    else:
+        print(history.render_overview(pairs))
+    return 0
+
+
 def _suites(_: argparse.Namespace) -> int:
     for name in builtin_suites():
         print(name)
@@ -498,6 +509,14 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--json", action="store_true")
     lib_arg(tp)
 
+    h = sub.add_parser("history", help="история прогонов по парам «провайдер + модель» из SQLite-журнала")
+    h.add_argument("model", nargs="?", help="часть имени модели или метки; без неё — обзор всех пар")
+    h.add_argument("--provider", help="часть имени провайдера")
+    h.add_argument("--limit", type=int, default=20, help="сколько последних прогонов пары показать")
+    h.add_argument("--drift", action="store_true", help="сравнить каждый снимок с предыдущим снимком той же пары")
+    h.add_argument("--json", action="store_true")
+    lib_arg(h)
+
     i = sub.add_parser("identify", help="найти ближайшие отпечатки в библиотеке (= library match)")
     i.add_argument("candidate")
     i.add_argument("--top", type=int, default=5)
@@ -576,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
             return _fingerprint_show(a)
         if a.cmd == "family":
             return _family(a)
+        if a.cmd == "history":
+            return _history(a)
         if a.cmd == "template":
             return _template(a)
         if a.cmd == "compare":

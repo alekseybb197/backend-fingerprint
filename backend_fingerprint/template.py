@@ -19,7 +19,7 @@ PROBES = ("base", "whitespace", "sys", "sys_empty", "dialog", "two_users", "late
 SERVER_DEPENDENT = frozenset({"tool"})
 MIN_FEATURES = 2     # у снимков без секции template известны только base и whitespace
 MIN_WRAPPED = 5      # столько совпавших признаков нужно, чтобы объяснить другой base скрытым промптом
-MIN_NAME_ACCURACY = 0.75  # слабое сходство не должно превращаться в предупреждение о подмене
+MIN_NAME_ACCURACY = 0.75  # ниже этой точности ближайший шаблон не называется: он случаен
 
 # Веса нужны только для ранжирования приблизительных совпадений. Это эвристическая
 # точность, а не вероятность: base и whitespace подтверждены живыми снимками и лучше
@@ -149,13 +149,20 @@ def _best_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def template_names(fp: Fingerprint) -> list[str]:
-    """Точно совместимые шаблоны либо ближайшие по взвешенной точности."""
-    return list(dict.fromkeys(r["template"] for r in _best_rows(rank_templates(fp))))
+    """Шаблоны, неотличимые от наблюдаемого. Приблизительные совпадения сюда не входят: по ним
+    нельзя судить о свойствах шаблона, например о режиме рассуждений по умолчанию."""
+    return list(dict.fromkeys(r["template"] for r in _best_rows(rank_templates(fp)) if r["status"] != "different"))
+
+
+def _named_rows(fp: Fingerprint) -> list[dict[str, Any]]:
+    """Лучшие строки, если сходство достаточно, чтобы назвать шаблон."""
+    rows = _best_rows(rank_templates(fp))
+    return rows if rows and (rows[0]["status"] != "different" or rows[0]["accuracy"] >= MIN_NAME_ACCURACY) else []
 
 
 def describe(fp: Fingerprint) -> str | None:
-    rows = rank_templates(fp)
-    best_rows = _best_rows(rows)
+    """Шаблон с точностью; None, если даже ближайший похож слабо."""
+    best_rows = _named_rows(fp)
     if not best_rows:
         return None
     best = best_rows[0]
@@ -181,13 +188,13 @@ def claimed_template(model: str) -> str | None:
 
 def name_mismatch(fp: Fingerprint) -> str | None:
     """Имя модели обещает один шаблон, а с достаточной точностью наблюдается другой."""
-    rows = rank_templates(fp)
-    claimed, names = claimed_template(fp.endpoint.model), template_names(fp)
-    if claimed is None or not names or claimed in names or rows[0]["accuracy"] < MIN_NAME_ACCURACY:
+    best = _named_rows(fp)
+    claimed, names = claimed_template(fp.endpoint.model), list(dict.fromkeys(r["template"] for r in best))
+    if claimed is None or not names or claimed in names:
         return None
-    closest = min((r for r in rows if r["template"] == claimed), key=lambda r: len(r["mismatches"]))
+    closest = min((r for r in rank_templates(fp) if r["template"] == claimed), key=lambda r: len(r["mismatches"]))
     if len({m["probe"] for m in closest["mismatches"]} - SERVER_DEPENDENT) < 2:
         return None  # одно расхождение объясняется настройкой сервера
     diffs = ", ".join(f"{m['probe']} {m['candidate']} вместо {m['reference']}" for m in closest["mismatches"][:4])
     return (f"модель названа {fp.endpoint.model}, а шаблон чата — {' или '.join(names)} "
-            f"(точность {rows[0]['accuracy']:.0%}; {diffs})")
+            f"(точность {best[0]['accuracy']:.0%}; {diffs})")

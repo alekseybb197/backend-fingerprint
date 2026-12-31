@@ -27,7 +27,7 @@ from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import RELATION_TEXT, Report, Thresholds, compare, fingerprint_distance, identify
 from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
 from backend_fingerprint.probes import load_suite
-from backend_fingerprint.storage import ObservationStore, StorageError, database_path
+from backend_fingerprint.storage import database_path, record_run
 from backend_fingerprint.thinking import ThinkingMode
 
 log = logging.getLogger(__name__)
@@ -180,21 +180,13 @@ async def scan(
             say(f"→ {item.spec.label}: сбор ({item.spec.model} @ {item.spec.endpoint})")
             run_id = new_fingerprint_id(item.spec.label)
             try:
-                with ObservationStore(db_path) as store:
-                    store.start_run(run_id, provider=item.spec.endpoint,
-                                    base_url=cfg.endpoints[item.spec.endpoint].base_url,
-                                    model=item.spec.model, requested_model=item.spec.model,
-                                    label=item.spec.label, trusted=item.spec.trusted)
-                    try:
-                        fp = await _collect_one(cfg, item.spec, http_factory=http_factory, run_id=run_id)
-                        item.path = fp.save(lib_dir / f"{fp.id}.json")
-                        store.complete_run(run_id, fp, item.path)
-                    except BaseException as e:
-                        try:
-                            store.fail_run(run_id, e)
-                        except StorageError:
-                            pass
-                        raise
+                with record_run(db_path, run_id, warn=log.warning, provider=item.spec.endpoint,
+                                base_url=cfg.endpoints[item.spec.endpoint].base_url,
+                                model=item.spec.model, requested_model=item.spec.model,
+                                label=item.spec.label, trusted=item.spec.trusted) as record:
+                    fp = await _collect_one(cfg, item.spec, http_factory=http_factory, run_id=run_id)
+                    item.path = fp.save(lib_dir / f"{fp.id}.json")
+                    record.complete(fp, item.path)
             except Exception as e:  # одна модель не должна срывать весь прогон
                 item.error = f"{type(e).__name__}: {e}"
                 say(f"✗ {item.spec.label}: {item.error}")
