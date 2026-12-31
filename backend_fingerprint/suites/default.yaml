@@ -160,9 +160,9 @@ numbers:
     - id: en_dice
       count: 241
       prompt: "Imagine an urn with balls numbered 1 to 355. You draw one ball, note its number and put it back. Report 241 such draws. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
-    - id: en_sensor
+    - id: en_tags
       count: 233
-      prompt: "Make up 233 unrelated readings of a device whose scale runs from 1 to 355. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
+      prompt: "A cloakroom has tags numbered 1 to 355. Write down 233 tags, each picked on its own; the same tag may come up again. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
     - id: en_crowd
       count: 248
       prompt: "Imagine 248 strangers, each asked to say any whole number from 1 to 355. Write down their answers. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."

@@ -17,7 +17,8 @@ LOW, HIGH = 1, 355
 MIN_NUMBERS, MIN_SHARE = 80, 0.55
 # В данных dubias за эти границы выходит около 0,1% ответов.
 MAX_MONOTONE, MAX_SAME_STEP, MAX_REPEATED = 0.85, 0.4, 0.5
-ATTEMPTS = 2              # отброшенный ответ запрашивается ещё раз
+MAX_OUTSIDE = 0.05        # доля чисел вне 1–355: больше — модель теряет разделители или не держит диапазон
+ATTEMPTS = 4              # столько раз запрашивается ответ, пока не подойдёт
 EXACT_PROMPTS = 14        # до стольких промптов перебираются все перестановки
 RANDOM_PERMUTATIONS = 20_000
 _TOKEN = re.compile(r"\d+|[^\W\d_]+|:")
@@ -43,12 +44,14 @@ def parse(text: str, count: int) -> tuple[list[int] | None, str | None]:
     current: list[int] = []
     for token in _TOKEN.findall(_LIST_INDEX.sub("", text)):
         if token.isdigit():
-            value = int(token) if len(token) <= 4 else 0
-            if LOW <= value <= HIGH:
-                current.append(value)
+            current.append(int(token) if len(token) <= 4 else 0)
         else:
             best, current = max(best, current, key=len), []
-    best = max(best, current, key=len)[:count]
+    row = max(best, current, key=len)
+    best = [v for v in row if LOW <= v <= HIGH]
+    if len(row) - len(best) > MAX_OUTSIDE * len(row):
+        return None, f"числа вне диапазона: {len(row) - len(best)} из {len(row)}"
+    best = best[:count]
     if len(best) < max(min(MIN_NUMBERS, count), MIN_SHARE * count):
         return None, f"мало чисел: {len(best)} из {count}"
     reason = _rule_made(best)

@@ -73,6 +73,13 @@ def test_rule_made_lists_are_rejected(values, reason):
     assert numbers.parse(json.dumps(values), 200) == (None, reason)
 
 
+def test_lost_separators_are_named():
+    glued = [292683, 143529, 208477, 1161]
+    values, reason = numbers.parse(json.dumps(ROW + glued * 5), 140)
+    assert values is None and reason == "числа вне диапазона: 20 из 140"
+    assert numbers.parse(json.dumps(ROW + glued), 120) == (ROW, None)  # единичные сбои не мешают
+
+
 def refusing(times: int):
     """Провайдер, который первые times раз вместо чисел считает подряд."""
     real, seen = fake_transport(3), {}
@@ -90,7 +97,7 @@ def refusing(times: int):
     return httpx.AsyncClient(transport=httpx.MockTransport(handler)), seen
 
 
-@pytest.mark.parametrize("times, kept", [(1, 12), (2, 0)])
+@pytest.mark.parametrize("times, kept", [(3, 12), (4, 0)])
 def test_bad_answer_is_asked_once_more_and_explained(times, kept):
     http, seen = refusing(times)
 
@@ -98,11 +105,11 @@ def test_bad_answer_is_asked_once_more_and_explained(times, kept):
         async with ChatClient("http://x/v1", "alpha", http=http, own_http=True) as c:
             return await collect(c, SUITE, label="t")
     fp = asyncio.run(go())
-    assert len(fp.numbers) == kept and set(seen.values()) == {2}
+    assert len(fp.numbers) == kept and set(seen.values()) == {4}
     lost = fp.collection.get("numbers_rejected", {})
     assert len(lost) == 12 - kept
     for x in lost.values():
-        assert x["reason"] == "счёт по порядку" and x["attempts"] == 2 and x["text"].startswith("[1, 2, 3")
+        assert x["reason"] == "счёт по порядку" and x["attempts"] == 4 and x["text"].startswith("[1, 2, 3")
     assert any("счёт по порядку ×12" in n for n in fp.notices) is (kept == 0)
 
 
