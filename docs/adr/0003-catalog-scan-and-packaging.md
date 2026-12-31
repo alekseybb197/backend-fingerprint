@@ -44,12 +44,12 @@
 4. **PyInstaller onefile**. Встроенные suite ищутся через `sys._MEIPASS`; `--suite default` работает
    и в бинарнике. uvicorn подключается через `collect_submodules`. transformers не включается.
    Зависимости разделены: `requirements.txt` — полный freeze разработки (политика проекта),
-   `requirements-runtime.txt` — для Docker и бинарника, `requirements-build.txt` — PyInstaller.
+   `requirements-runtime.txt` — для бинарника, `requirements-build.txt` — PyInstaller.
 
 ## Последствия
 
 - Бинарник привязан к ОС/архитектуре и glibc машины сборки (локальная сборка на Ubuntu 24.04 требует
-  glibc 2.38). Переносимая сборка — `packaging/Dockerfile.build` на bullseye (glibc 2.31).
+  glibc 2.38). Для переносимости собирайте на самой старой целевой системе.
 - В бинарнике прокси не сверяет токены (нет transformers); аудиты, `scan` и `library` работают полностью.
 - Поле `notices` добавлено без смены `schema_version`: значение по умолчанию совместимо со старыми снимками.
 - `identify` теперь возвращает и недоверенные снимки (как и раньше), помечая их; вердикт строится только

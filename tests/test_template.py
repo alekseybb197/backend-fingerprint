@@ -8,7 +8,7 @@ import random
 import httpx
 import pytest
 
-from backend_fingerprint import cli, template
+from backend_fingerprint import cli, summary, template
 from backend_fingerprint.client import ChatClient
 from backend_fingerprint.collector import bind_request_context, collect
 from backend_fingerprint.compare import check_template, compare
@@ -62,7 +62,8 @@ def test_approximate_template_has_weighted_accuracy():
     # Наблюдение airu: база и пробелы подходят Qwen3.5–3.8, а роли принимает сервер.
     fp = snapshot("Qwen3.5–3.8", late_sys=12, developer=6, tool=237, model="qwen3.6-35b")
     best = template.rank_templates(fp)[0]
-    assert template.template_names(fp) == ["Qwen3.5–3.8"]
+    # Точным совпадением это не считается, но ближайший шаблон называется.
+    assert template.template_names(fp) == [] and template.describe(fp).startswith("Qwen3.5–3.8,")
     assert best["status"] == "different" and best["matched"] == 7 and best["total"] == 10
     assert best["accuracy"] == pytest.approx(18 / 21)
     assert "точность 86%" in template.describe(fp)
@@ -74,7 +75,8 @@ def test_one_role_difference_still_returns_approximate_template():
     # Наблюдение kl: late_sys отклонён, как ожидается, отличаются developer и tool.
     fp = snapshot("Qwen3.5–3.8", developer=6, tool=238, model="qwen3.6-35b")
     best = template.rank_templates(fp)[0]
-    assert template.template_names(fp) == ["Qwen3.5–3.8"]
+    # Точным совпадением это не считается, но ближайший шаблон называется.
+    assert template.template_names(fp) == [] and template.describe(fp).startswith("Qwen3.5–3.8,")
     assert best["status"] == "different" and best["matched"] == 8 and best["total"] == 10
     assert best["accuracy"] == pytest.approx(19 / 21)
     assert "точность 90%" in template.describe(fp)
@@ -177,3 +179,17 @@ def test_cli(tmp_path, capsys):
     assert cli.main(["template", str(path)]) == 0
     out = capsys.readouterr().out
     assert "Qwen4" in out and "⚠️" in out
+
+
+def test_weak_similarity_is_not_named():
+    # Наблюдения GigaChat 4 и Alice: из двух признаков совпал один, и подходило до девяти шаблонов.
+    fp = snapshot(only=("base", "whitespace"), base=39)
+    assert template.rank_templates(fp)[0]["accuracy"] == 0.5
+    assert template.template_names(fp) == [] and template.describe(fp) is None
+
+
+def test_approximate_template_says_nothing_about_thinking():
+    fp = snapshot("Qwen3.5–3.8", developer=6, tool=238)
+    fp.collection.update(thinking="off", thinking_via="не требуется")
+    assert "Qwen3.5–3.8" in template.describe(fp)
+    assert summary.build(fp)["thinking"]["text"] == "рассуждений нет и без специального параметра"

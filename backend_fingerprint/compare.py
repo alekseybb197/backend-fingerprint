@@ -9,7 +9,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
-from backend_fingerprint import integrity, stats, template
+from backend_fingerprint import integrity, numbers, stats, template
 from backend_fingerprint.family import SERVER_DEPENDENT, family_name, same_family
 from backend_fingerprint.fingerprint import Fingerprint, Library, utcnow
 from backend_fingerprint.probes import DIAGNOSTIC_SECTIONS
@@ -40,6 +40,8 @@ class Thresholds(BaseModel):
     mmd_min_groups: int = Field(2, ge=1)
     mmd_min_samples: int = Field(8, ge=2)
     min_probe_coverage: float = Field(0.8, gt=0.0, le=1.0)
+    numbers_alpha: float = Field(0.01, gt=0.0, lt=1.0)
+    numbers_min_prompts: int = Field(8, ge=8)  # при меньшем числе промптов p < 0.01 недостижимо
     behavior_min_similarity: float = 0.3
     latency_tps_ratio_warn: float = 1.8
 
@@ -73,6 +75,9 @@ def _common(c: Fingerprint, r: Fingerprint, kind: str) -> list[str]:
         k[len(pre):] for k, h in c.probe_hashes.items()
         if k.startswith(pre) and r.probe_hashes.get(k) == h
     )
+
+
+common_probes = _common  # для consensus: пробы с одинаковым хешем, то есть снятые в одних условиях
 
 
 def _r(x: float, nd: int = 4) -> float | None:
@@ -236,6 +241,25 @@ def check_mmd(c: Fingerprint, r: Fingerprint, th: Thresholds, rng: np.random.Gen
                        detail=f"отличие не обнаружено (p={res['p_value']:.3g}); это не доказательство равенства")
 
 
+def check_numbers(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult:
+    """Числовая проба. Не выше warn: чувствительность к квантизации и тюнингу ещё не измерена (ADR-0013)."""
+    ids = [i for i in _common(c, r, "num") if i in c.numbers and i in r.numbers]
+    if len(ids) < th.numbers_min_prompts:
+        return CheckResult(name="numbers", status="skip",
+                           detail=f"мало общих числовых ответов: {len(ids)} < {th.numbers_min_prompts}")
+    for fp, who in ((c, "кандидата"), (r, "эталона")):
+        if fp.samples and integrity.inspect(fp.samples)["damaged"]:
+            return CheckResult(name="numbers", status="skip", detail=f"ответы {who} испорчены, числам верить нельзя")
+    res = numbers.compare({i: c.numbers[i] for i in ids}, {i: r.numbers[i] for i in ids})
+    metrics = {k: _r(v, 5) for k, v in res.items()}
+    if res["p_value"] < th.numbers_alpha:
+        return CheckResult(name="numbers", status="warn", metrics=metrics,
+                           detail=f"модели предпочитают разные числа (p={res['p_value']:.4g}, "
+                                  f"разделение {res['separation']:.3f})")
+    return CheckResult(name="numbers", status="pass", metrics=metrics,
+                       detail=f"предпочтения чисел не различаются (p={res['p_value']:.3g}); это не доказательство равенства")
+
+
 def _behavior_similarity(a: list[str], b: list[str]) -> float:
     return min(1.0, median(1.0 if x == y else stats.cosine_texts(x, y) for x in a for y in b))
 
@@ -279,7 +303,7 @@ def check_latency(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult
 def check_collection(c: Fingerprint, th: Thresholds) -> CheckResult:
     """Отделяет реальное сходство от сходства на случайно уцелевших запросах."""
     actual = {"tok": len(c.tokenizer_deltas), "lp": len(c.logprobs),
-              "smp": len(c.samples), "beh": len(c.behavior), "tpl": len(c.template)}
+              "smp": len(c.samples), "beh": len(c.behavior), "tpl": len(c.template), "num": len(c.numbers)}
     planned = {k: v for k, v in c.planned_probes.items() if v > 0}
     if not planned:
         return CheckResult(name="collection", status="skip",
@@ -410,12 +434,14 @@ def check_template(c: Fingerprint, r: Fingerprint) -> CheckResult:
 
 
 def _relation(checks: dict[str, CheckResult]) -> Relation:
-    family, lp, mmd = (checks[k].status for k in ("family", "logprobs", "mmd"))
+    family, lp, mmd, num = (checks[k].status for k in ("family", "logprobs", "mmd", "numbers"))
     if family == "warn":
         return "different_family"
-    if lp == "pass" and mmd != "fail":
-        return "same_model"
-    if family == "pass" and "fail" in (lp, mmd):
+    if "fail" not in (lp, mmd) and num != "warn":
+        # Без logprobs нужны два независимых подтверждения: тексты и числа.
+        if lp == "pass" or (mmd == "pass" and num == "pass"):
+            return "same_model"
+    if family == "pass" and ("fail" in (lp, mmd) or num == "warn"):
         return "same_family"
     return "unknown"
 
@@ -434,6 +460,7 @@ def compare(c: Fingerprint, r: Fingerprint, th: Thresholds | None = None,
         check_template(c, r),
         check_logprobs(c, r, th),
         check_mmd(c, r, th, rng),
+        check_numbers(c, r, th),
         check_behavior(c, r, th),
         check_latency(c, r, th),
         check_endpoint_metadata(c, r),

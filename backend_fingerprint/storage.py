@@ -8,7 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from backend_fingerprint.client import sanitize_url
 from backend_fingerprint.fingerprint import Fingerprint, utcnow
@@ -95,7 +98,7 @@ CREATE INDEX IF NOT EXISTS evaluations_run ON evaluations(run_id);
 
 
 class StorageError(RuntimeError):
-    """Ошибка журнала наблюдений; сбор не должен молча потерять запись."""
+    """Ошибка журнала наблюдений. Сбор она не прерывает, но о потерянной записи нужно предупредить."""
 
 
 def database_path(library_dir: str | Path) -> Path:
@@ -104,7 +107,7 @@ def database_path(library_dir: str | Path) -> Path:
 
 def _coverage(fp: Fingerprint) -> float | None:
     actual = {"tok": len(fp.tokenizer_deltas), "lp": len(fp.logprobs),
-              "smp": len(fp.samples), "beh": len(fp.behavior), "tpl": len(fp.template)}
+              "smp": len(fp.samples), "beh": len(fp.behavior), "tpl": len(fp.template), "num": len(fp.numbers)}
     planned = {k: v for k, v in fp.planned_probes.items() if v > 0}
     total = sum(planned.values())
     if not total:
@@ -242,3 +245,69 @@ class ObservationStore:
             raise
         except sqlite3.Error as e:
             raise StorageError(f"не удалось отметить сбой прогона {run_id}: {e}") from None
+
+    def runs(self, *, model: str | None = None, provider: str | None = None) -> list[dict[str, Any]]:
+        """Прогоны от старых к новым. model — часть имени модели или метки, provider — часть имени провайдера."""
+        try:
+            rows = self._db().execute(
+                """SELECT r.id, p.name AS provider, m.canonical_name AS model, r.label, r.status, r.created_at,
+                          r.finished_at, r.file_path, r.file_sha256, r.context_sha256, r.trusted_source AS trusted,
+                          r.coverage, r.errors_count, r.summary_json, r.error
+                   FROM runs r JOIN providers p ON p.id=r.provider_id JOIN models m ON m.id=r.model_id
+                   ORDER BY r.created_at, r.rowid""").fetchall()
+        except sqlite3.Error as e:
+            raise StorageError(f"не удалось прочитать журнал: {e}") from None
+        out = []
+        for row in map(dict, rows):
+            # Фильтр в Python: LIKE в SQLite не различает регистр только для латиницы.
+            if model and not any(model.casefold() in row[k].casefold() for k in ("model", "label")):
+                continue
+            if provider and provider.casefold() not in row["provider"].casefold():
+                continue
+            row["summary"] = json.loads(row.pop("summary_json") or "{}")
+            row["trusted"] = bool(row["trusted"])
+            out.append(row)
+        return out
+
+
+class RunRecord:
+    """Запись одного прогона. Без store ничего не делает: журнал недоступен, сбор продолжается."""
+
+    def __init__(self, store: ObservationStore | None, run_id: str, warn: Callable[[str], None]):
+        self._store, self._run_id, self._warn = store, run_id, warn
+        self.recorded = False
+
+    def complete(self, fp: Fingerprint, file_path: str | Path) -> None:
+        if self._store is None:
+            return
+        try:
+            self._store.complete_run(self._run_id, fp, file_path)
+            self.recorded = True
+        except StorageError as e:
+            self._warn(f"SQLite-журнал: отпечаток сохранён, но прогон не записан: {e}")
+
+
+@contextmanager
+def record_run(path: str | Path, run_id: str, *, warn: Callable[[str], None], **start: Any) -> Iterator[RunRecord]:
+    """Ведёт запись прогона. Ошибка журнала превращается в предупреждение, ошибка сбора — в статус failed."""
+    store = ObservationStore(path)
+    try:
+        store.__enter__()
+        store.start_run(run_id, **start)
+    except StorageError as e:
+        store.__exit__()
+        warn(f"SQLite-журнал недоступен, прогон не будет записан: {e}")
+        yield RunRecord(None, run_id, warn)
+        return
+    record = RunRecord(store, run_id, warn)
+    try:
+        yield record
+    except BaseException as e:
+        if not record.recorded:
+            try:
+                store.fail_run(run_id, e)
+            except StorageError as lost:
+                warn(f"SQLite-журнал: сбой прогона не записан: {lost}")
+        raise
+    finally:
+        store.__exit__()

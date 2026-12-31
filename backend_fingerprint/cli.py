@@ -12,7 +12,7 @@ import secrets
 import sys
 from pathlib import Path
 
-from backend_fingerprint import __version__, stats, summary, template
+from backend_fingerprint import __version__, consensus, history, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -22,7 +22,8 @@ from backend_fingerprint.compare import Thresholds, compare, identify, render_re
 from backend_fingerprint.family import describe_family, family_name, rank_families
 from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
-from backend_fingerprint.storage import ObservationStore, StorageError, database_path
+from backend_fingerprint.progress import Display
+from backend_fingerprint.storage import ObservationStore, StorageError, database_path, record_run
 from backend_fingerprint.thinking import ThinkingError
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
@@ -59,10 +60,6 @@ def _load_fp(ref: str, library_dir: str) -> Fingerprint:
     if fp is None:
         raise CLIError(f"отпечаток {ref!r} не найден ни как файл, ни как id/label в {library_dir}")
     return fp
-
-
-def _progress(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)
 
 
 # --- команды ----------------------------------------------------------------
@@ -104,6 +101,8 @@ def _endpoint_args(a: argparse.Namespace):
         raise CLIError("--extra-body должен быть JSON-объектом")
     if getattr(a, "no_agent", False):
         suite.agent = None
+    if getattr(a, "no_numbers", False):
+        suite.numbers = None
     base_url, model, api_key, warnings, provider = _resolve_endpoint(a)
     for w in warnings:
         print(f"предупреждение: {w}", file=sys.stderr)
@@ -114,32 +113,24 @@ async def _collect(a: argparse.Namespace) -> int:
     suite, base_url, model, api_key, extra, provider = _endpoint_args(a)
     db_path = database_path(_library_dir(a))
     run_id = new_fingerprint_id(a.label)
-    try:
-        with ObservationStore(db_path) as store:
-            store.start_run(run_id, provider=provider, base_url=base_url, model=model,
-                            requested_model=a.model, label=a.label, trusted=a.trusted,
-                            suite_sha256=suite.sha256())
-            try:
-                async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
-                                      rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
+    with record_run(db_path, run_id, warn=lambda text: print(f"предупреждение: {text}", file=sys.stderr),
+                    provider=provider, base_url=base_url, model=model, requested_model=a.model, label=a.label,
+                    trusted=a.trusted, suite_sha256=suite.sha256()) as record:
+        async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
+                              rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
+            async with Display(enabled=not a.quiet) as display:
+                with display.track() as track:
                     fp = await collect(client, suite, label=a.label, trusted=a.trusted,
                                        concurrency=a.concurrency, thinking=a.thinking,
-                                       recheck=not a.no_recheck, run_id=run_id)
-                out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
-                if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
-                    out = out / f"{fp.id}.json"
-                fp.save(out)
-                store.complete_run(run_id, fp, out)
-            except BaseException as e:
-                try:
-                    store.fail_run(run_id, e)
-                except StorageError:
-                    pass  # не заменяем исходную ошибку сбора ошибкой журнала
-                raise
-    except StorageError as e:
-        raise CLIError(f"SQLite-журнал: {e}") from None
+                                       recheck=not a.no_recheck, run_id=run_id, track=track)
+        out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
+        if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
+            out = out / f"{fp.id}.json"
+        fp.save(out)
+        record.complete(fp, out)
     print(f"отпечаток: {out}")
-    print(f"журнал SQLite: {db_path}")
+    if record.recorded:
+        print(f"журнал SQLite: {db_path}")
     print(f"  logprobs={fp.capabilities.get('logprobs')} tok={len(fp.tokenizer_deltas)} "
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
@@ -187,11 +178,15 @@ def _scan(a: argparse.Namespace) -> int:
         raise CLIError(f"{a.models}: {e}") from None
     only = [x.strip() for x in a.only.split(",") if x.strip()] if a.only else None
     try:
-        items, _ = asyncio.run(scan(
-            cfg, a.library, only=only, parallel=a.parallel, skip_existing=a.skip_existing,
-            top=a.top, run_compare=not a.no_compare, thresholds=_thresholds(a.thresholds),
-            progress=None if a.quiet else _progress,
-        ))
+        async def run():
+            async with Display(enabled=not a.quiet) as display:
+                items, _library = await scan(
+                    cfg, a.library, only=only, parallel=a.parallel, skip_existing=a.skip_existing,
+                    top=a.top, run_compare=not a.no_compare, thresholds=_thresholds(a.thresholds),
+                    progress=display.say, track=display.track,
+                )
+            return items
+        items = asyncio.run(run())
     except ValueError as e:
         raise CLIError(str(e)) from None
     summary = scan_summary(items)
@@ -253,14 +248,17 @@ async def _stability(a: argparse.Namespace) -> int:
     if not 2 <= a.runs <= 50 or not 0 <= a.threshold <= 1:
         raise CLIError("--runs: от 2 до 50; --threshold: от 0 до 1")
     suite, base_url, model, api_key, extra, _provider = _endpoint_args(a)
-    suite.latency = suite.agent = None
+    suite.latency = suite.agent = suite.numbers = None
     if not any((suite.tokenizer, suite.logprobs, suite.sampling)):
         raise CLIError("stability требует пробы tokenizer, logprobs или sampling")
     async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
                           rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
-        fps = [await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency,
-                           thinking=a.thinking, recheck=False)
-               for i in range(a.runs)]
+        fps = []
+        async with Display(enabled=not a.quiet) as display:
+            for i in range(a.runs):
+                with display.track(f"[{i + 1}/{a.runs}]") as track:
+                    fps.append(await collect(client, suite, label=f"stability-{i + 1}", concurrency=a.concurrency,
+                                             thinking=a.thinking, recheck=False, track=track))
     result = summarize(fps, a.threshold)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return {"stable": 0, "unstable": 3, "inconclusive": 4}[result["verdict"]]
@@ -288,7 +286,7 @@ def _fingerprint_show(a: argparse.Namespace) -> int:
     result = {"summary": overview} | fp.model_dump(include={"id", "label", "schema_version", "trusted", "created_at", "endpoint",
                                     "capabilities", "planned_probes", "collection", "errors", "notices"})
     result["probe_counts"] = {"tok": len(fp.tokenizer_deltas), "lp": len(fp.logprobs),
-                              "smp": len(fp.samples), "beh": len(fp.behavior), "lat": len(fp.latency.ttft_ms),
+                              "smp": len(fp.samples), "num": len(fp.numbers), "beh": len(fp.behavior), "lat": len(fp.latency.ttft_ms),
                               **{kind: len(values) for kind, values in fp.diagnostics.items()}}
     if a.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -337,6 +335,45 @@ def _template(a: argparse.Namespace) -> int:
         mode = f" ({template.MODES[r['mode']]})" if r["mode"] else ""
         print(f"  {r['matched']:>2}/{r['total']}  {r['accuracy']:>4.0%}  {r['template']}{mode}")
     return 0
+
+
+def _history(a: argparse.Namespace) -> int:
+    path = database_path(_library_dir(a))
+    if not path.is_file():
+        raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
+    try:
+        with ObservationStore(path) as store:
+            runs = store.runs(model=a.model, provider=a.provider)
+    except StorageError as e:
+        raise CLIError(f"SQLite-журнал: {e}") from None
+    pairs = history.build(runs, drift=a.drift, limit=a.limit)
+    if a.json:
+        print(json.dumps(pairs, ensure_ascii=False, indent=2))
+    elif not pairs:
+        print("подходящих прогонов в журнале нет")
+    elif a.model or a.provider or a.drift:
+        print("\n\n".join(history.render_pair(p) for p in pairs))
+    else:
+        print(history.render_overview(pairs))
+    return 0
+
+
+def _consensus(a: argparse.Namespace) -> int:
+    if bool(a.refs) == bool(a.model):
+        raise CLIError("укажите либо снимки, либо --model")
+    if a.refs:
+        fps = list({fp.id: fp for fp in (_load_fp(ref, a.library) for ref in a.refs)}.values())
+    else:
+        want = [m.casefold() for m in a.model]
+        fps = [fp for fp in Library.load_dir(a.library).items.values()
+               if any(m in fp.endpoint.model.casefold() or m in fp.label.casefold() for m in want)]
+        if not a.all:
+            fps = consensus.latest(fps)
+    if len(fps) < 2:
+        raise CLIError(f"подходящих снимков: {len(fps)}; для согласия нужно не меньше {consensus.MIN_GROUP}")
+    result = consensus.analyze(fps, _thresholds(a.thresholds))
+    print(json.dumps(result, ensure_ascii=False, indent=2) if a.json else consensus.render(result))
+    return 0 if result["status"] == "found" else EXIT["inconclusive"]
 
 
 def _suites(_: argparse.Namespace) -> int:
@@ -445,6 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--rpm", type=_positive, help="не больше N запросов в минуту (без ключа темп подбирается по 429)")
         sp.add_argument("--rate-limit-wait", type=_positive, default=300.0,
                         help="сколько секунд один запрос может ждать снятия 429 (по умолчанию 300)")
+        sp.add_argument("-q", "--quiet", action="store_true", help="без строки состояния в stderr")
         sp.add_argument("--extra-body", help="JSON-объект дополнительных параметров запроса")
         sp.add_argument("--thinking", choices=["auto", "off", "minimal", "as-is"], default="auto",
                         help="auto (по умолчанию) — отключить рассуждения, а если нельзя — сократить; "
@@ -456,6 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--label", required=True, help="метка модели")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
     c.add_argument("--no-agent", action="store_true", help="не проверять работу с инструментами")
+    c.add_argument("--no-numbers", action="store_true", help="не снимать числовую пробу")
     c.add_argument("--no-recheck", action="store_true",
                    help="не переснимать с concurrency=1, если ответы испорчены (порча всё равно отмечается)")
     c.add_argument("--out", help="файл или каталог (по умолчанию <корень настроек>/fingerprints/<id>.json)")
@@ -497,6 +536,22 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--top", type=int, default=3)
     tp.add_argument("--json", action="store_true")
     lib_arg(tp)
+
+    cs = sub.add_parser("consensus", help="согласны ли между собой снимки одной модели (доверенный эталон не нужен)")
+    cs.add_argument("refs", nargs="*", help="файлы, id или label; либо --model")
+    cs.add_argument("--model", action="append", help="часть имени модели или метки в библиотеке; можно повторять")
+    cs.add_argument("--all", action="store_true", help="учитывать все снимки, а не последний у каждого провайдера")
+    cs.add_argument("--thresholds", help="YAML с порогами")
+    cs.add_argument("--json", action="store_true")
+    lib_arg(cs)
+
+    h = sub.add_parser("history", help="история прогонов по парам «провайдер + модель» из SQLite-журнала")
+    h.add_argument("model", nargs="?", help="часть имени модели или метки; без неё — обзор всех пар")
+    h.add_argument("--provider", help="часть имени провайдера")
+    h.add_argument("--limit", type=int, default=20, help="сколько последних прогонов пары показать")
+    h.add_argument("--drift", action="store_true", help="сравнить каждый снимок с предыдущим снимком той же пары")
+    h.add_argument("--json", action="store_true")
+    lib_arg(h)
 
     i = sub.add_parser("identify", help="найти ближайшие отпечатки в библиотеке (= library match)")
     i.add_argument("candidate")
@@ -576,6 +631,10 @@ def main(argv: list[str] | None = None) -> int:
             return _fingerprint_show(a)
         if a.cmd == "family":
             return _family(a)
+        if a.cmd == "consensus":
+            return _consensus(a)
+        if a.cmd == "history":
+            return _history(a)
         if a.cmd == "template":
             return _template(a)
         if a.cmd == "compare":

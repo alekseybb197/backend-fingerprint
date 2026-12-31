@@ -242,10 +242,19 @@ async def _text(call: Call, s: Scenario, max_steps: int, max_tokens: int) -> dic
     return run.finish(reason=f"не уложилась в {max_steps} шагов")
 
 
+def _jobs() -> list[tuple[str, Scenario]]:
+    return [("native", s) for s in SCENARIOS] + [("react_text", s) for s in SCENARIOS if s.id in TEXT_SCENARIOS]
+
+
+def planned_runs(repeats: int) -> int:
+    return len(_jobs()) * repeats
+
+
 async def evaluate(call: Call, *, repeats: int, max_steps: int, max_tokens: int,
-                   on_error: Callable[[str], None]) -> dict[str, dict[str, list[dict[str, Any]]]]:
+                   on_error: Callable[[str], None],
+                   on_done: Callable[[], None] = lambda: None) -> dict[str, dict[str, list[dict[str, Any]]]]:
     """Прогоняет все сценарии. Результат: режим → сценарий → список прогонов."""
-    jobs = [("native", s) for s in SCENARIOS] + [("react_text", s) for s in SCENARIOS if s.id in TEXT_SCENARIOS]
+    jobs = _jobs()
     out: dict[str, dict[str, list[dict[str, Any]]]] = {}
 
     async def one(mode: str, s: Scenario) -> tuple[str, str, dict[str, Any] | None]:
@@ -254,6 +263,8 @@ async def evaluate(call: Call, *, repeats: int, max_steps: int, max_tokens: int,
         except APIError as e:
             on_error(f"agent:{mode}:{s.id}: {e}")
             return mode, s.id, None
+        finally:
+            on_done()
 
     for mode, sid, run in await asyncio.gather(*(one(m, s) for m, s in jobs for _ in range(repeats))):
         if run is not None:

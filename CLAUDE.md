@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0011`.
+Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0013`.
 
 ## Структура
 
@@ -10,6 +10,10 @@
 - `backend_fingerprint/collector.py` — сбор отпечатка
 - `backend_fingerprint/stats.py` — JS для top-k logprobs, char-ngram признаки, MMD-тест
 - `backend_fingerprint/compare.py` — проверки, вердикт, `fingerprint_distance`, identify, вывод
+- `backend_fingerprint/storage.py`, `history.py` — SQLite-журнал прогонов и команда `history`
+- `backend_fingerprint/progress.py` — строка состояния при сборе
+- `backend_fingerprint/numbers.py` — числовая проба: разбор ответа и парный тест
+- `backend_fingerprint/consensus.py` — согласие снимков без эталона, медианы по группе, команда `consensus`
 - `backend_fingerprint/summary.py` — сводка `summary` в начале отпечатка
 - `backend_fingerprint/agent.py` — сценарии с инструментами и текстовый ReAct
 - `backend_fingerprint/template.py` — шаблон чата по числу токенов: таблица, `template`
@@ -18,7 +22,7 @@
 - `backend_fingerprint/catalog.py` — `scan` по models.yaml, выбор эталона, матрица расстояний
 - `backend_fingerprint/cli.py` — CLI (collect, compare, identify, scan, library, suites, backends)
 - `tests/fake_provider.py` — фейковый провайдер для тестов
-- `packaging/` — PyInstaller spec, точка входа, Dockerfile.build; `scripts/build.sh` — сборка бинарника
+- `packaging/` — PyInstaller spec и точка входа; `scripts/build.sh` — сборка бинарника
 
 ## Политики
 

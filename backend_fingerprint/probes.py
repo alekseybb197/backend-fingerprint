@@ -37,6 +37,17 @@ class TemplateProbe(BaseModel):
     tools: list[dict[str, Any]] | None = None
 
 
+class NumberProbe(PromptProbe):
+    """Просьба назвать count «случайных» чисел от 1 до 355."""
+    count: int = Field(ge=100, le=400)
+
+    @model_validator(mode="after")
+    def _count_in_prompt(self) -> "NumberProbe":
+        if str(self.count) not in self.prompt:
+            raise ValueError(f"в промпте {self.id} нет числа {self.count}")
+        return self
+
+
 def _unique(probes: list[Any]) -> list[Any]:
     ids = [p.id for p in probes]
     dup = {i for i in ids if ids.count(i) > 1}
@@ -82,6 +93,18 @@ class SamplingSection(BaseModel):
     max_tokens: int = Field(24, ge=1, le=512)
     use_n_param: bool = False  # не все провайдеры поддерживают n>1
     probes: list[PromptProbe]
+
+    @field_validator("probes")
+    @classmethod
+    def _check_unique(cls, v: list[Any]) -> list[Any]:
+        return _unique(v)
+
+
+class NumbersSection(BaseModel):
+    temperature: float = Field(1.0, gt=0.0, le=2.0)
+    top_p: float = Field(1.0, gt=0.0, le=1.0)
+    max_tokens: int = Field(2048, ge=512, le=8192)
+    probes: list[NumberProbe]
 
     @field_validator("probes")
     @classmethod
@@ -143,6 +166,7 @@ class Suite(BaseModel):
     template: TemplateSection | None = None
     logprobs: LogprobSection | None = None
     sampling: SamplingSection | None = None
+    numbers: NumbersSection | None = None
     behavior: BehaviorSection | None = None
     latency: LatencySection | None = None
     knowledge: DiagnosticSection | None = None
@@ -152,7 +176,7 @@ class Suite(BaseModel):
 
     @model_validator(mode="after")
     def _non_empty(self) -> "Suite":
-        if not any((self.tokenizer, self.template, self.logprobs, self.sampling, self.behavior, self.latency, self.knowledge, self.error_signatures, self.capabilities, self.agent)):
+        if not any((self.tokenizer, self.template, self.logprobs, self.sampling, self.numbers, self.behavior, self.latency, self.knowledge, self.error_signatures, self.capabilities, self.agent)):
             raise ValueError("suite не содержит ни одной секции")
         return self
 
@@ -174,7 +198,7 @@ class Suite(BaseModel):
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     def probe_hashes(self) -> dict[str, str]:
-        """Ключ — '<kind>:<id>'. kind: base, tok, tpl, lp, smp, beh."""
+        """Ключ — '<kind>:<id>'. kind: base, tok, tpl, lp, smp, num, beh."""
         out: dict[str, str] = {}
         if self.tokenizer:
             out["base:baseline"] = self._hash("base", self.tokenizer.baseline, {})
@@ -193,6 +217,10 @@ class Suite(BaseModel):
             sec = self.sampling.model_dump(include={"temperature", "top_p", "max_tokens"})
             for p in self.sampling.probes:
                 out[f"smp:{p.id}"] = self._hash("smp", p.prompt, sec)
+        if self.numbers:
+            sec = self.numbers.model_dump(include={"temperature", "top_p", "max_tokens"})
+            for p in self.numbers.probes:
+                out[f"num:{p.id}"] = self._hash("num", p.prompt, {**sec, "count": p.count})
         if self.behavior:
             sec = self.behavior.model_dump(include={"temperature", "max_tokens"})
             for p in self.behavior.probes:
@@ -214,7 +242,8 @@ class Suite(BaseModel):
     def subset(self, fraction: float, rng: random.Random, min_per_section: int = 3) -> "Suite":
         """Случайная выборка проб: каждый аудит выглядит по-разному, что мешает
         адаптивному провайдеру распознать проверку по фиксированному набору запросов.
-        Малые секции (до min_per_section проб включительно) сохраняются целиком."""
+        Малые секции (до min_per_section проб включительно) сохраняются целиком, как и numbers:
+        у двух случайных выборок было бы слишком мало общих промптов."""
         if not 0.0 < fraction <= 1.0:
             raise ValueError("fraction должна быть в диапазоне (0, 1]")
         if fraction == 1.0:
