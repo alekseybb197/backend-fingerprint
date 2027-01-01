@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import time
 import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -17,7 +18,7 @@ from typing import Any
 
 from backend_fingerprint.client import sanitize_url
 from backend_fingerprint.fingerprint import Fingerprint, canonical_model, utcnow
-from backend_fingerprint.migrations import (StorageError, drop_unused_models, inspect_version, migrate, model_id_of,
+from backend_fingerprint.migrations import (BUSY_TIMEOUT_MS, StorageError, drop_unused_models, inspect_version, migrate, model_id_of,
                                             open_read_only)
 
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024  # защита от сжатой «бомбы» в чужой базе
@@ -67,6 +68,20 @@ def read_snapshots(path: str | Path) -> list[tuple[str, bytes]]:
     return out
 
 
+def misplaced_snapshots(db: sqlite3.Connection) -> list[str]:
+    """Прогоны, под которыми лежит чужой или нечитаемый снимок: так бывало при общем --out до ADR-0017."""
+    out = []
+    for run_id, blob, sha256 in db.execute("SELECT s.run_id, s.data, r.file_sha256 FROM snapshots s JOIN runs r ON r.id=s.run_id"):
+        try:
+            found = json.loads(_unpack(blob, sha256)).get("id")
+        except (StorageError, ValueError) as e:
+            out.append(f"прогон {run_id}: снимок не читается ({e})")
+            continue
+        if found != run_id:
+            out.append(f"прогон {run_id}: сохранён чужой снимок {found}")
+    return out
+
+
 def _coverage(fp: Fingerprint) -> float | None:
     actual = {"tok": len(fp.tokenizer_deltas), "lp": len(fp.logprobs),
               "smp": len(fp.samples), "beh": len(fp.behavior), "tpl": len(fp.template), "num": len(fp.numbers)}
@@ -76,6 +91,31 @@ def _coverage(fp: Fingerprint) -> float | None:
         return None
     complete = sum(min(actual.get(k, 0), count) for k, count in planned.items())
     return round(complete / total, 4)
+
+
+def _use_wal(db: sqlite3.Connection) -> None:
+    """Включает WAL: читатели и писатель не мешают друг другу.
+
+    Режим меняется один раз за жизнь базы, но в этот момент SQLite не ждёт соседний процесс, а сразу отвечает «locked»,
+    поэтому ожидание здесь своё. Без WAL база тоже исправна, и прогон из-за него терять нельзя.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
+    while True:
+        try:
+            if db.execute("PRAGMA journal_mode").fetchone()[0] not in ("wal", "memory"):
+                db.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if not _is_locked(e):
+                raise
+            if time.monotonic() > deadline:
+                log.warning("режим WAL не включён: база занята другим процессом")
+                return
+            time.sleep(0.02)
+
+
+def _is_locked(e: BaseException) -> bool:
+    return "locked" in str(e) or "busy" in str(e)
 
 
 class ObservationStore:
@@ -99,14 +139,14 @@ class ObservationStore:
                     source.close()
             else:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                self.conn = sqlite3.connect(self.path, timeout=5.0)
+                self.conn = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_MS / 1000)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA foreign_keys=ON")
-            self.conn.execute("PRAGMA busy_timeout=5000")
+            self.conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
             # До проверки версии в базу не пишется ничего: она может быть чужой или новее программы.
             if inspect_version(self.conn, self.path).pending:
                 migrate(self.conn, None if self.copy else self.path, self.warn)
-            self.conn.execute("PRAGMA journal_mode=WAL")
+            _use_wal(self.conn)
         except StorageError:
             self._close()
             raise
@@ -184,11 +224,15 @@ class ObservationStore:
         except sqlite3.Error as e:
             raise StorageError(f"не удалось начать прогон {run_id}: {e}") from None
 
-    def complete_run(self, run_id: str, fp: Fingerprint, file_path: str | Path) -> None:
-        """Привязывает уже сохранённый JSON; digest позволяет позже обнаружить подмену/перемещение."""
+    def complete_run(self, run_id: str, fp: Fingerprint, file_path: str | Path, data: bytes | None = None) -> None:
+        """Привязывает уже сохранённый JSON; digest позволяет позже обнаружить подмену/перемещение.
+
+        Содержимое берётся из fp, а не из файла: его мог успеть заменить другой процесс, и под этим id оказался бы чужой
+        снимок. data — исходные байты, когда снимок пришёл из файла.
+        """
         path = Path(file_path).expanduser().resolve()
         try:
-            data = path.read_bytes()
+            data = fp.to_bytes() if data is None else data
             digest = hashlib.sha256(data).hexdigest()
             summary_json = json.dumps(fp.summary, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
                                       allow_nan=False)
@@ -311,7 +355,8 @@ class ObservationStore:
 
     def import_file(self, path: str | Path, provider: str | None = None, canonical: str | None = None) -> str | None:
         """Добавляет снимок, снятый без журнала. Возвращает каноническое имя или None, если прогон уже записан."""
-        fp = Fingerprint.load(path)
+        data = Path(path).read_bytes()
+        fp = Fingerprint.parse(data, str(path))
         db = self._db()
         if db.execute("SELECT 1 FROM runs WHERE id=?", (fp.id,)).fetchone():
             return None
@@ -321,7 +366,7 @@ class ObservationStore:
                        requested_model=fp.endpoint.model, label=fp.label, trusted=fp.trusted,
                        suite_sha256=fp.suite_sha256, created_at=fp.created_at,
                        canonical=canonical or fp.canonical_model or None)
-        self.complete_run(fp.id, fp, path)
+        self.complete_run(fp.id, fp, path, data)
         return self.canonical_of(fp.id)
 
     def model_runs(self, canonical: str | None = None) -> list[dict[str, Any]]:
@@ -348,14 +393,27 @@ class ObservationStore:
             raise StorageError(f"не удалось прочитать снимки: {e}") from None
         return out
 
-    def save_reference(self, canonical: str, kind: str, inputs_sha256: str, run_ids: list[str], providers: int,
+    def reference_inputs(self, canonical: str) -> list[tuple[str, str, str, bool]]:
+        """Состав прогонов модели: от него зависит эталон."""
+        return [(r[0], r[1], r[2], bool(r[3])) for r in self._db().execute(
+            "SELECT r.id, p.name, r.alias, r.trusted_source FROM runs r JOIN snapshots s ON s.run_id=r.id "
+            "JOIN providers p ON p.id=r.provider_id JOIN models m ON m.id=r.model_id "
+            "WHERE r.status='complete' AND m.canonical_name=? ORDER BY r.id", (canonical,))]
+
+    def save_reference(self, canonical: str, inputs: list[tuple[str, str, str, bool]], kind: str, inputs_sha256: str, run_ids: list[str], providers: int,
                        parameters: dict[str, Any], evaluations: list[dict[str, Any]]) -> bool:
-        """Добавляет новую версию эталона. Прежние остаются: по ним видно, как он уточнялся."""
+        """Добавляет новую версию эталона. Прежние остаются: по ним видно, как он уточнялся.
+
+        inputs — состав, по которому он рассчитан. Если соседний процесс уже изменил состав, ничего не пишется и
+        поднимается StaleReference: иначе устаревший эталон лёг бы поверх нового.
+        """
         db = self._db()
         dump = lambda x: json.dumps(x, ensure_ascii=False, separators=(",", ":"), allow_nan=False)  # noqa: E731
         try:
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                if self.reference_inputs(canonical) != inputs:
+                    raise StaleReference(canonical)
                 model_id = db.execute("SELECT id FROM models WHERE canonical_name=?", (canonical,)).fetchone()[0]
                 last = db.execute("SELECT inputs_sha256 FROM model_references WHERE model_id=? ORDER BY id DESC LIMIT 1",
                                   (model_id,)).fetchone()
@@ -435,16 +493,29 @@ class ObservationStore:
         return out
 
 
-class RunRecord:
-    """Запись одного прогона. Без store ничего не делает: журнал недоступен, сбор продолжается."""
+class StaleReference(Exception):
+    """За время расчёта эталона состав прогонов изменился."""
 
-    def __init__(self, store: ObservationStore | None, run_id: str, warn: Callable[[str], None]):
-        self._store, self._run_id, self._warn = store, run_id, warn
+
+class RunRecord:
+    """Запись одного прогона. Без store ничего не делает: журнал недоступен, сбор продолжается.
+
+    retry — открыть журнал и начать запись ещё раз, если перед сбором он был занят.
+    """
+
+    def __init__(self, store: ObservationStore | None, run_id: str, warn: Callable[[str], None],
+                 retry: Callable[[], ObservationStore] | None = None):
+        self._store, self._run_id, self._warn, self._retry = store, run_id, warn, retry
         self.recorded = False
         self.canonical: str | None = None
         self.given_name = store.given_name(run_id) if store else ""
 
     def complete(self, fp: Fingerprint, file_path: str | Path) -> None:
+        if self._store is None and self._retry is not None:
+            try:
+                self._store = self._retry()
+            except StorageError as e:
+                self._warn(f"SQLite-журнал недоступен, прогон не будет записан: {e}. Добавить его позже: library import {file_path}")
         if self._store is None:
             return
         try:
@@ -466,14 +537,29 @@ class RunRecord:
 @contextmanager
 def record_run(path: str | Path, run_id: str, *, warn: Callable[[str], None], **start: Any) -> Iterator[RunRecord]:
     """Ведёт запись прогона. Ошибка журнала превращается в предупреждение, ошибка сбора — в статус failed."""
+    started = utcnow()
     store = ObservationStore(path, warn=warn)
-    try:
+
+    def begin() -> ObservationStore:
         store.__enter__()
-        store.start_run(run_id, **start)
+        try:
+            store.start_run(run_id, created_at=started, **start)
+        except BaseException:
+            store.__exit__()
+            raise
+        return store
+
+    try:
+        begin()
     except StorageError as e:
         store.__exit__()
-        warn(f"SQLite-журнал недоступен, прогон не будет записан: {e}")
-        yield RunRecord(None, run_id, warn)
+        busy = _is_locked(e)
+        warn(f"SQLite-журнал занят, запишу прогон после сбора: {e}" if busy
+             else f"SQLite-журнал недоступен, прогон не будет записан: {e}")
+        try:
+            yield RunRecord(None, run_id, warn, begin if busy else None)
+        finally:
+            store.__exit__()
         return
     record = RunRecord(store, run_id, warn)
     try:

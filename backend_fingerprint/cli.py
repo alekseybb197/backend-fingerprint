@@ -24,10 +24,10 @@ from backend_fingerprint.client import APIError, ChatClient, sanitize_url
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
 from backend_fingerprint.family import describe_family, family_name, rank_families
-from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, check_canonical, new_fingerprint_id
+from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, check_canonical, file_stamp, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.progress import Display
-from backend_fingerprint.storage import ObservationStore, StorageError, database_path, read_snapshots, record_run
+from backend_fingerprint.storage import ObservationStore, StorageError, database_path, misplaced_snapshots, read_snapshots, record_run
 from backend_fingerprint.thinking import ThinkingError
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
@@ -131,6 +131,10 @@ async def _collect(a: argparse.Namespace) -> int:
     suite, base_url, model, api_key, extra, provider = _endpoint_args(a)
     db_path = database_path(_library_dir(a))
     run_id = new_fingerprint_id(a.label)
+    out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{run_id}.json"
+    if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
+        out = out / f"{run_id}.json"
+    before = file_stamp(out)
     with record_run(db_path, run_id, warn=lambda text: print(f"предупреждение: {text}", file=sys.stderr),
                     provider=provider, base_url=base_url, model=model, requested_model=a.model, label=a.label,
                     trusted=a.trusted, suite_sha256=suite.sha256(), canonical=a.canonical) as record:
@@ -142,10 +146,9 @@ async def _collect(a: argparse.Namespace) -> int:
                                        concurrency=a.concurrency, thinking=a.thinking,
                                        recheck=not a.no_recheck, run_id=run_id, track=track)
         fp.canonical_model = a.canonical or record.given_name
-        out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
-        if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
-            out = out / f"{fp.id}.json"
-        fp.save(out)
+        wanted, out = out, fp.save(out, before=before)
+        if out != wanted:
+            _warn(f"{wanted} за время сбора записал другой процесс, снимок сохранён рядом: {out}")
         record.complete(fp, out)
     print(f"отпечаток: {out}")
     if record.recorded:
@@ -468,6 +471,8 @@ def _db_status(path: Path, as_json: bool) -> int:
             info |= {"version": state.version, "history": state.history,
                      "pending": [{"version": m.version, "name": m.name} for m in state.pending],
                      "problems": [] if state.empty else migrations.problems(db, state.version)}
+            if state.version >= 2 and not info["problems"]:
+                info["problems"] = misplaced_snapshots(db)
         finally:
             db.close()
     except (StorageError, sqlite3.Error) as e:

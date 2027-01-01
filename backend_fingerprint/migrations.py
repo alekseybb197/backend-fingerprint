@@ -20,6 +20,7 @@ from backend_fingerprint import __version__
 from backend_fingerprint.fingerprint import canonical_model, utcnow
 
 LOG_SINCE = 4          # с этой версии база хранит историю обновлений
+BUSY_TIMEOUT_MS = 30_000  # обычное ожидание соседнего процесса
 LOCK_TIMEOUT_MS = 60_000  # параллельный процесс может в это время делать копию большой базы
 
 
@@ -413,7 +414,7 @@ def migrate(db: sqlite3.Connection, path: Path | None, warn: Callable[[str], Non
         kept = f"; копия сохранена: {saved}" if saved else ""
         raise StorageError(f"{where}: обновление отменено, база осталась прежней: {e}{kept}") from None
     finally:
-        db.execute("PRAGMA busy_timeout=5000")
+        db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
     if saved:
         warn(f"база обновлена до схемы {SCHEMA_VERSION}, прогоны и снимки сверены")
     return inspect_version(db, where)

@@ -22,7 +22,7 @@ from backend_fingerprint.compare import Thresholds, _common, compare, fingerprin
 from backend_fingerprint.consensus import _cliques
 from backend_fingerprint.family import SERVER_DEPENDENT
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, LatencyStats
-from backend_fingerprint.storage import ObservationStore, StorageError
+from backend_fingerprint.storage import ObservationStore, StaleReference, StorageError
 
 METHOD = 1             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
 MIN_PROVIDERS = 3      # меньшее число провайдеров большинства не образует
@@ -484,14 +484,20 @@ def _pairs(ref: Reference, runs: list[Run], th: Thresholds | None) -> list[dict[
 
 def refresh(store: ObservationStore, canonical: str | None, th: Thresholds | None = None) -> bool:
     """Пересчитывает эталон модели, если изменился состав прогонов или доверие к ним."""
-    runs = load(store, canonical) if canonical else []
+    if not canonical:
+        return False
+    inputs = store.reference_inputs(canonical)
+    runs = load(store, canonical)
     if not runs:
         return False
-    state = repr((METHOD, sorted((r.fp.id, *r.source, r.trusted) for r in runs)))
     ref = build(runs, th)
-    return store.save_reference(canonical, ref.kind, hashlib.sha256(state.encode()).hexdigest(),
-                                sorted(r.fp.id for r in ref.runs), len({s[0] for s in ref.sources}), parameters(ref),
-                                _pairs(ref, runs, th))
+    digest = hashlib.sha256(repr((METHOD, inputs)).encode()).hexdigest()
+    try:
+        return store.save_reference(canonical, inputs, ref.kind, digest, sorted(r.fp.id for r in ref.runs),
+                                    len({s[0] for s in ref.sources}), parameters(ref), _pairs(ref, runs, th))
+    except StaleReference:
+        # Пока шёл расчёт, соседний процесс изменил состав. Он пересчитает эталон после своей записи, повтор здесь лишний.
+        return False
 
 
 def trust_warnings(store: ObservationStore, canonical: str | None, run_ids: Iterable[str] | None = None) -> list[str]:
