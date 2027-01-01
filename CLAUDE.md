@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0019`.
+Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0020`.
 
 ## Структура
 
@@ -16,6 +16,7 @@
 - `backend_fingerprint/progress.py` — строка состояния при сборе
 - `backend_fingerprint/numbers.py` — числовая проба: разбор ответа и парный тест
 - `backend_fingerprint/consensus.py` — согласие снимков без эталона, медианы по группе, команда `consensus`
+- `backend_fingerprint/likeness.py` — шкала сходства 0–100 и её опорные точки
 - `backend_fingerprint/reference.py` — эталон канонической модели, выводы по провайдерам, `report` и `models`
 - `backend_fingerprint/summary.py` — сводка `summary` в начале отпечатка
 - `backend_fingerprint/agent.py` — сценарии с инструментами и текстовый ReAct

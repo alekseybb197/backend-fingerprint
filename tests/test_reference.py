@@ -9,10 +9,10 @@ from contextlib import closing
 import numpy as np
 import pytest
 
-from backend_fingerprint import cli, numbers, reference, stats
+from backend_fingerprint import cli, likeness, numbers, reference, stats
 from backend_fingerprint.compare import Thresholds
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, canonical_model, default_label
-from backend_fingerprint.reference import Run, assess, build, corrected, pool, report, resemblance
+from backend_fingerprint.reference import Run, assess, build, corrected, pool, report
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path
 from test_storage import _cli_root, downgrade
 
@@ -218,10 +218,26 @@ def test_collect_warns_about_unlike_trusted_run(tmp_path, monkeypatch, capsys):
         assert ("не похож на прежние доверенные" in capsys.readouterr().err) is warned
 
 
-def test_resemblance_finds_same_model_under_other_name():
-    ref = build([run(1, n, f"p{n}") for n in range(3)])
-    assert resemblance(ref, [run(1, 7, "p0", canonical="другая")])["indistinguishable"]
-    assert not resemblance(ref, [run(3, 7, "p0", canonical="третья")])["indistinguishable"]
+def test_likeness_is_graded():
+    """Сходство — шкала: повтор выше, чужая модель внизу, а не «отличается» в обоих случаях."""
+    a, twin, other = (pool([[r.fp]], "m") for r in (run(1, 1, "a"), run(1, 2, "b"), run(3, 3, "c")))
+    near, far = likeness.likeness(a, twin), likeness.likeness(a, other)
+    assert near["band"] == "repeat" and far["band"] == "other" and near["index"] - far["index"] > 50
+    assert near["index"] == likeness.likeness(twin, a)["index"]
+    indexes = [float(np.interp(x, *zip(*likeness.SCALE["samples"]))) for x in (.005, .04, .1, .3)]
+    assert [likeness.band(i) for i in indexes] == ["repeat", "sibling", "relative", "other"]
+    other.probe_hashes = {}
+    assert likeness.likeness(a, other) is None
+
+
+def test_other_tokenizer_caps_likeness():
+    a, b = (pool([[run(1, n, "a").fp]], "m") for n in (1, 2))
+    for fp in (a, b):
+        fp.tokenizer_deltas = {f"t{n}": n for n in range(10)}
+        fp.probe_hashes |= {f"tok:t{n}": "h" for n in range(10)}
+    assert likeness.likeness(a, b)["band"] == "repeat"
+    b.tokenizer_deltas = {k: v + 5 for k, v in b.tokenizer_deltas.items()}
+    assert likeness.likeness(a, b)["band"] == "other"
 
 
 def test_report_shows_problem_common_to_provider():
@@ -240,38 +256,54 @@ def about(runs, current):
 
 def test_run_report_first_same_and_changed():
     first = about([], run(1, 1, "a"))
-    assert (first["level"], first["before"]["status"], first["claimed"]) == ("info", "first", None)
+    assert (first["level"], first["before"]["runs"], first["claimed"]) == ("info", 0, None)
     same = about([run(1, 1, "a")], run(1, 2, "a"))
-    assert (same["level"], same["before"]["status"]) == ("ok", "same") and same["claimed"] is None
+    assert same["before"]["like"]["band"] == "repeat" and same["claimed"] is None
+    assert "отвечает как раньше" in reference.render_run(same)
     changed = about([run(1, 1, "a"), run(1, 2, "a")], run(2, 3, "a"))
-    assert changed["level"] == "warn" and "могли смениться" in changed["conclusion"]
+    assert changed["level"] == "warn" and "модель могла смениться" in changed["conclusion"]
 
 
 def test_run_report_provider_does_not_confirm_itself():
     """Подмена, которая повторяется из прогона в прогон, всё равно видна по другим провайдерам."""
     others = [run(1, n, f"p{n}") for n in range(3)]
     r = about([*others, run(2, 5, "fake"), run(2, 6, "fake")], run(2, 7, "fake"))
-    assert r["before"]["status"] == "same" and r["claimed"]["kind"] == "consensus" and r["claimed"]["verdict"] == "model"
-    assert {s["provider"] for s in r["claimed"]["sources"]} == {"p0", "p1", "p2"}
+    assert r["before"]["like"]["index"] > 60 and r["claimed"]["band"] == "other" and r["level"] == "warn"
+    assert {x["provider"] for x in r["ranking"]} == {"p0", "p1", "p2"}
+    assert "без доверенного прогона не видно" in r["conclusion"]
+
+
+def test_run_report_confirms_claim_and_ranks_others():
+    data = [run(1, 1, "home", trusted=True), run(3, 2, "x", canonical="n"), run(1, 4, "z", canonical="близнец")]
+    r = about(data, run(1, 3, "prov"))
+    assert r["level"] == "ok" and "похоже на заявленную модель" in r["conclusion"] and "не отделить" in r["conclusion"]
+    assert r["claimed"]["trusted"] and r["ranking"][-1]["canonical"] == "n" and r["models"] == 2
+    text = reference.render_run(r)
+    assert "[заявленная модель, доверенный]" in text and "других моделей в этом режиме" not in text
+    assert "других моделей в этом режиме в базе нет" in reference.render_run(about(data[:1], run(1, 3, "prov")))
 
 
 def test_run_report_finds_model_behind_other_name():
     data = [run(1, 1, "home", trusted=True), run(2, 2, "home", trusted=True, canonical="cheap")]
-    for _, fp in ((r, r.fp) for r in data):
-        fp.samples = {}
     r = about(data, run(2, 3, "prov"))
-    assert r["level"] == "warn" and "cheap" in r["conclusion"] and "от заявленной модели отличается" in r["conclusion"]
-    assert r["similar"][0]["canonical"] == "cheap" and "ближайшие в базе" in reference.render_run(r)
+    assert r["level"] == "warn" and "противоречит заявленному" in r["conclusion"] and "похожа на cheap" in r["conclusion"]
+    assert r["ranking"][0]["canonical"] == "cheap" and "заявленная модель, доверенный" in reference.render_run(r)
+    pair, = [p for p in report([*data, run(2, 3, "prov")], "m")["providers"] if p["provider"] == "prov"]
+    assert pair["judgement"]["level"] == "warn"
 
 
-def test_not_significant_is_not_indistinguishable():
-    a, b = run(1, 1, "a"), run(1, 2, "b", canonical="n")
-    for r, text in ((a, "короткий ответ"), (b, "совсем другое поведение модели")):
-        r.fp.behavior = {"b": [text]}
-        r.fp.probe_hashes["beh:b"] = "h"
-    s = about([b], a)["similar"][0]
-    assert not s["indistinguishable"] and s["close"] and s["beyond_repeats"] == ["behavior"]
-    assert "похожа, но больше обычного разброса отличается стиль" in reference.render_run(about([b], a))
+def test_run_report_without_claimed_model_names_nearest():
+    r = about([run(2, 1, "x", canonical="n"), run(3, 2, "x", canonical="k")], run(2, 3, "prov"))
+    assert r["level"] == "info" and "больше всего похожа на n (x)" in r["conclusion"]
+    r = about([run(3, 2, "x", canonical="k")], run(2, 3, "prov"))
+    assert r["level"] == "info" and "близких моделей в базе нет, ближайшая — k (x)" in r["conclusion"]
+
+
+def test_same_mode_of_another_provider_beats_trusted_in_other_mode():
+    """Домашний прогон с рассуждениями сверяется с провайдером в том же режиме, а не объявляется ненайденным."""
+    data = [in_mode(run(1, 1, "home", trusted=True), OFF), in_mode(run(1, 2, "cloud"), MINIMAL)]
+    r = about(data, in_mode(run(1, 3, "home", trusted=True), MINIMAL))
+    assert r["level"] == "ok" and r["claimed"]["provider"] == "cloud"
 
 
 OFF, MINIMAL = ({v: k for k, v in reference.MODE_CONTEXTS.items()}[m] for m in ("off", "minimal"))
@@ -291,14 +323,14 @@ def test_other_reasoning_mode_is_named_not_counted_as_difference():
     cloud[1].fp.tokenizer_deltas["t0"] = 99
     r = about([*home, cloud[0]], cloud[1])
     text = reference.render_run(r)
-    assert r["level"] == "info" and "как в прошлых прогонах, но с эталоном не сравнивалась: режимы разные" in r["conclusion"]
+    assert r["level"] == "info" and "точного сравнения нет: режимы разные" in r["conclusion"] and not r["ranking"]
     assert "токенизатор сходится в 5 из 6 проб (кроме t0); каждый запрос длиннее на 28 токенов" in text
     assert "снимите эталон в том же режиме: collect … --thinking minimal" in text
     assert "режимы разные" in reference.render(report([*home, *cloud], "m"))
     # Эталон в нужном режиме сразу делает пару сравнимой, а прежние прогоны не мешают.
     matched = in_mode(run(1, 9, "home", trusted=True), MINIMAL)
     r = about([*home, matched, cloud[0]], cloud[1])
-    assert r["claimed"]["verdict"] == "serving" and "across" not in r
+    assert r["level"] == "ok" and r["claimed"]["trusted"] and not r["difference"]["across"]
     warning, = reference.outliers([*home, matched])
     assert "первый в этом режиме" in reference.describe_outlier(warning)
     # Чужой extra_body — не режим: что именно отличается, неизвестно.
@@ -338,17 +370,17 @@ def test_run_report_with_unusable_snapshots():
 def test_cli_collect_prints_report_and_report_run(tmp_path, monkeypatch, capsys):
     root, suite = _cli_root(tmp_path, monkeypatch)
     assert collect(root, suite, "--probe-fraction", "1") == 0
-    assert "первый снимок этой модели" in capsys.readouterr().out
+    assert "в базе нет снимков с общими пробами" in capsys.readouterr().out
     assert collect(root, suite, "--probe-fraction", "1") == 0
-    assert "прошлые прогоны этой пары (1): не отличаются" in capsys.readouterr().out
+    assert "прошлые прогоны этой пары (1): сходство" in capsys.readouterr().out
     assert collect(root, suite, "--probe-fraction", "1", "--no-report") == 0
     assert "сходство с накопленными" not in capsys.readouterr().out
     lib = ["--library", str(root / "fingerprints")]
     with ObservationStore(database_path(root / "fingerprints")) as store:
         run_id = store.runs()[0]["id"]
     assert cli.main(["report", "--run", run_id, "--json", *lib]) == 0
-    assert json.loads(capsys.readouterr().out)["before"] | {} == json.loads(json.dumps(
-        {"runs": 2, "status": "same", "model": [], "serving": [], "same": ["logprobs", "mmd"]}))
+    before = json.loads(capsys.readouterr().out)["before"]
+    assert before["runs"] == 2 and before["like"]["band"] == "repeat" and before["serving"] == []
     assert cli.main(["report", *lib]) == cli.main(["report", "alpha", "--run", run_id, *lib]) == 1
     assert cli.main(["report", "--run", "нет", *lib]) == 1
 
@@ -397,7 +429,7 @@ def test_builds_behind_one_name_are_separate_sources():
     runs = [run(1, 1, "home"), run(2, 2, "home")]
     runs[0].variant, runs[1].variant = "iq3_xxs", "q4_k_m"
     r = reference.run_report(runs, runs[1].fp.id)
-    assert r["before"]["status"] == "first" and r["claimed"]["verdict"] == "differs"
+    assert r["before"]["runs"] == 0 and r["claimed"]["band"] == "other"
     assert build(runs).kind == "none" and r["alias"] == "m [q4_k_m]"
 
 
@@ -557,7 +589,7 @@ def test_cli_import_trust_and_report(tmp_path, capsys):
     capsys.readouterr()
     assert cli.main(["report", "m", *lib]) == 0
     out = capsys.readouterr().out
-    assert "вопрос к модели" in out and "эталон снят со сборки iq3_xxs" in out
+    assert "противоречит заявленному" in out and "сходство" in out
     # Файл базы команды чтения не меняют, а команды изменения меняют.
     db = tmp_path / "x.sqlite3"
     shutil.copy(tmp_path / "lib" / "observations.sqlite3", db)
