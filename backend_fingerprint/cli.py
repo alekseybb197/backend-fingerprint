@@ -24,7 +24,7 @@ from backend_fingerprint.client import APIError, ChatClient, sanitize_url
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
 from backend_fingerprint.family import describe_family, family_name, rank_families
-from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, check_canonical, default_label, file_stamp, new_fingerprint_id
+from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, check_canonical, default_label, file_stamp, new_fingerprint_id, short_id
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.progress import Display
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path, damaged_measurements, full_files, read_fingerprints, record_run
@@ -179,6 +179,7 @@ async def _collect_one(a: argparse.Namespace, thinking: str) -> Fingerprint:
     print(f"отпечаток: {out}")
     if record.recorded:
         print(f"журнал SQLite: {db_path}")
+        print(f"прогон: {short_id(fp.id)}")
         print(f"каноническая модель: {record.canonical}")
     print(f"  logprobs={fp.capabilities.get('logprobs')} tok={len(fp.tokenizer_deltas)} "
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
@@ -536,10 +537,10 @@ def _report(a: argparse.Namespace) -> int:
         raise CLIError("укажите модель или --run ID")
     if a.run:
         with _open_store(a) as store:
-            runs = reference.load(store)
-        if not any(r.fp.id == a.run for r in runs):
-            raise CLIError(f"готового прогона {a.run} со снимком в журнале нет; список — команда history")
-        result = reference.run_report(runs, a.run, _thresholds(a.thresholds))
+            run_id, runs = store.resolve_run(a.run), reference.load(store)
+        if not any(r.fp.id == run_id for r in runs):
+            raise CLIError(f"у прогона {run_id} в базе нет замеров")
+        result = reference.run_report(runs, run_id, _thresholds(a.thresholds))
         print(json.dumps(result, ensure_ascii=False, indent=2) if a.json else reference.render_run(result, a.top))
         return 0
     with _open_store(a) as store:
@@ -578,7 +579,8 @@ def _refreshed(store: ObservationStore, models: set[str], run_ids: list[str] | N
 
 def _library_trust(a: argparse.Namespace) -> int:
     with _open_store(a, write=True) as store:
-        return _refreshed(store, store.set_trust(a.runs, not a.off, a.note), a.runs)
+        runs = [store.resolve_run(r) for r in a.runs]
+        return _refreshed(store, store.set_trust(runs, not a.off, a.note), runs)
 
 
 def _library_import(a: argparse.Namespace) -> int:
@@ -801,7 +803,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     rp = sub.add_parser("report", help="выводы по модели: провайдеры против эталона и похожие на неё модели")
     rp.add_argument("model", nargs="?", help="каноническое имя или имя у провайдера")
-    rp.add_argument("--run", metavar="ID", help="отчёт об одном прогоне против всех остальных")
+    rp.add_argument("--run", metavar="ID", help="отчёт об одном прогоне против всех остальных: id, его короткий хвост из history или last")
     rp.add_argument("--top", type=int, default=5, help="сколько ближайших чужих моделей показать")
     rp.add_argument("--thresholds", help="YAML с порогами")
     rp.add_argument("--json", action="store_true")
@@ -861,7 +863,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp = lsub.add_parser("pack", help="добавить в SQLite-журнал снимки, записанные старыми версиями")
     lib_arg(lp)
     lt = lsub.add_parser("trust", help="пометить прогоны журнала доверенными и пересчитать эталон")
-    lt.add_argument("runs", nargs="+", help="id прогонов")
+    lt.add_argument("runs", nargs="+", help="id прогонов или их короткие хвосты из history")
     lt.add_argument("--off", action="store_true", help="снять пометку")
     lt.add_argument("--note", help="откуда доверие, например «веса с Hugging Face, IQ3»")
     lib_arg(lt)

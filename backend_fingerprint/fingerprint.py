@@ -186,6 +186,12 @@ def new_fingerprint_id(label: str) -> str:
     return f"{slug}-{ts}-{secrets.token_hex(3)}"
 
 
+def short_id(run_id: str) -> str:
+    """Короткий хвост id для показа и ввода. У id, составленных иначе, — весь id."""
+    tail = run_id.rsplit("-", 1)[-1]
+    return tail if re.fullmatch(r"[0-9a-f]{6}", tail) else run_id
+
+
 def model_key(name: str) -> str:
     """Имя модели без префикса поставщика: шлюзы отдают то «qwen/qwen3.8-flash», то «qwen3.8-flash»."""
     return name.rsplit("/", 1)[-1].casefold()

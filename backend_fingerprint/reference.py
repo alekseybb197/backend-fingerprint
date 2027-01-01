@@ -24,7 +24,7 @@ from backend_fingerprint.family import SERVER_DEPENDENT
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, LatencyStats, build_alias
 from backend_fingerprint.storage import ObservationStore, StaleReference, StorageError
 
-METHOD = 4             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
+METHOD = 5             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
 MIN_PROVIDERS = 3      # меньшее число провайдеров большинства не образует
 MAX_RUNS = 5           # последних ответов источника на одну пробу: старые описывают прежнее состояние провайдера
 MAX_TEXTS, MAX_REPEATS = 48, 6  # семплов и повторов logprobs на пробу от одного источника
@@ -522,6 +522,16 @@ def _sets(runs: Iterable[Run]) -> list[list[Run]]:
     return list(out.values())
 
 
+def _past(current: Run, runs: list[Run]) -> tuple[dict[str, Any] | None, Pooled, Pooled, int] | None:
+    """Прогон против прежних прогонов той же пары: сходство, оба отпечатка и число прежних прогонов."""
+    same = [r for r in runs if r.fp.id != current.fp.id and not r.unusable and (r.source, r.canonical) == (current.source, current.canonical)]
+    if not same:
+        return None
+    base = pool([[r.fp for r in same]], current.canonical, like=current.fp)
+    mine = pool([[current.fp]], current.canonical, like=base)
+    return likeness.likeness(mine, base) or likeness.rough(mine, base), mine, base, len(same)
+
+
 def judge(mine: list[Run], runs: list[Run]) -> dict[str, Any]:
     """Подтверждается ли заявленное имя: на что похожа пара и насколько.
 
@@ -545,13 +555,21 @@ def judge(mine: list[Run], runs: list[Run]) -> dict[str, Any]:
         score = (bool(claimed and not claimed["rough"]), bool(claimed), bool(exact), bool(roughly))
         if best is None or score > weight:
             best, weight = found, score
-    level, text = _conclude(best)
+    usable = [r for r in mine if not r.unusable]
+    past = _past(max(usable, key=lambda r: (r.fp.created_at, r.fp.id)), runs) if usable else None
+    best["own"] = None
+    if past and past[0] and not past[0]["rough"]:
+        best["own"] = past[0] | {"provider": mine[0].provider, "alias": source[1], "runs": past[3]}
+    stable = best["own"] and best["own"]["band"] in ("repeat", "sibling")
+    level, text = _conclude(best, alone=bool(stable))
     newest = max((r.fp for r in mine), key=lambda f: (len(f.tokenizer_deltas), f.created_at))
     best["name_check"] = check = _name_check(newest, canonical)
     if check and not check["matches"]:
         level, text = "warn", f"{check['text']}; {text}" if level == "warn" else f"противоречит заявленному: {check['text']}; {text}"
     elif check and level == "info" and best["claimed"] is None:
         level, text = "likely", f"семейство соответствует имени: {check['text']}; {text}"
+    if stable and best["claimed"] is None and level != "warn":
+        text = f"та же модель, что в прошлых прогонах этой пары, сходство {best['own']['index']} из 100; {text}"
     return best | {"level": level, "conclusion": text}
 
 
@@ -567,9 +585,9 @@ def _name_check(fp: Fingerprint, canonical: str) -> dict[str, Any] | None:
     return {"matches": matches, "text": text}
 
 
-def _conclude(r: dict[str, Any]) -> tuple[str, str]:
+def _conclude(r: dict[str, Any], alone: bool = False) -> tuple[str, str]:
     """Вывод о заявленном имени. Уровни: ok — подтверждается, likely — не противоречит, но сверено грубо,
-    info — сказать нельзя, warn — противоречие."""
+    info — сказать нельзя, warn — противоречие. alone — пара повторяет саму себя, а других источников модели может не быть."""
     claimed = r["claimed"]
     top = next((x for x in r["ranking"] if not x["same_model"]), None)
     near = top if top and top["band"] in ("repeat", "sibling") else None  # на неё действительно похоже
@@ -588,6 +606,8 @@ def _conclude(r: dict[str, Any]) -> tuple[str, str]:
                             f"токенизатор совпал в {same} из {kin['tokenizer_total']} проб")
         if hint and hint["band"] == "family":
             return "info", f"заявленную модель сверить не с чем; семейство, похоже, как у {name(hint)}"
+        if alone:
+            return "info", "независимо подтвердить нечем: ни другого провайдера этой модели, ни родственных моделей в базе нет"
         if top or hint:
             closest = max(filter(None, (top, hint)), key=lambda x: x["index"])
             return "info", f"в базе нет ни этой модели у других провайдеров, ни родственных; ближайшая из чужих — {name(closest)}"
@@ -692,12 +712,10 @@ def run_report(runs: list[Run], run_id: str, th: Thresholds | None = None) -> di
     if current.unusable:
         out["level"], out["conclusion"] = "warn", f"снимок ненадёжен ({current.unusable}); {out['conclusion']}"
 
-    same_pair = [r for r in past if (r.source, r.canonical) == (current.source, current.canonical)]
-    before: dict[str, Any] = {"runs": len(same_pair), "like": None, "serving": []}
-    if same_pair:
-        base = pool([[r.fp for r in same_pair]], current.canonical, like=current.fp)
-        mine = pool([[current.fp]], current.canonical, like=base)
-        before |= {"like": likeness.likeness(mine, base) or likeness.rough(mine, base), "serving": evidence(mine, base, th)["serving"]}
+    before: dict[str, Any] = {"runs": 0, "like": None, "serving": []}
+    if earlier := _past(current, runs):
+        like, mine, base, count = earlier
+        before = {"runs": count, "like": like, "serving": evidence(mine, base, th)["serving"]}
     out["before"] = before
     if before["like"] and before["like"]["band"] in ("relative", "other"):
         out["level"] = "warn"
@@ -777,7 +795,8 @@ def _names(codes: list[str]) -> str:
 
 def _item(x: dict[str, Any]) -> str:
     """Строка списка сходства: индекс, кто это и чем измерено."""
-    notes = [t for t, on in (("заявленная модель", x["same_model"]), ("доверенный", x["trusted"])) if on]
+    notes = [t for t, on in (("заявленная модель", x.get("same_model")), ("доверенный", x.get("trusted"))) if on] or \
+        ([f"эта же пара, прошлых прогонов {x['runs']}"] if "same_model" not in x else [])
     signals = [f"{SIGNALS[k]} {v:.3f}" for k, v in x["signals"].items()]
     if x["rough"] and x["tokenizer_total"]:
         signals.append(f"токенизатор сходится в {x['tokenizer_total'] - x['tokenizer_different']} из {x['tokenizer_total']} проб")
@@ -788,6 +807,11 @@ def _item(x: dict[str, Any]) -> str:
             f"{likeness.BAND_TEXT['kin' if x['kin'] and x['band'] == 'other' else x['band']]} ({', '.join(signals)})")
 
 
+def _own_shown(j: dict[str, Any]) -> bool:
+    """Прошлые прогоны пары попадают в список, если их там ещё нет: доверенная пара сверяется с собой и так."""
+    return bool(j["own"]) and not any((x["provider"], x["alias"]) == (j["own"]["provider"], j["own"]["alias"]) for x in j["ranking"])
+
+
 def _judgement(j: dict[str, Any], top: int, indent: str) -> list[str]:
     lines = []
     everyone = sorted(j["ranking"] + j["rough"], key=lambda x: (not x["signals"], -x["index"]))
@@ -795,6 +819,8 @@ def _judgement(j: dict[str, Any], top: int, indent: str) -> list[str]:
     shown = [x for x in everyone if x["kin"] or x["band"] != "other"][:top] or everyone[:1]
     if j["claimed"] and j["claimed"] not in shown:  # заявленная модель видна всегда
         shown.append(j["claimed"])
+    if _own_shown(j):
+        shown.insert(0, j["own"])
     if shown:
         lines.append(f"{indent}на что похожа:" if any(x["kin"] or x["band"] != "other" for x in shown) else f"{indent}похожих нет, ближайшая:")
         lines += [f"{indent}  {_item(x)}" for x in shown]
@@ -867,6 +893,9 @@ def render_run(r: dict[str, Any], top: int = 3) -> str:
     b = r["before"]
     if not b["runs"]:
         lines.append("  прошлые прогоны этой пары: нет")
+    elif _own_shown(r):
+        if b["serving"]:
+            lines.append(f"  с прошлых прогонов изменилась обработка запроса: {_names(b['serving'])}")
     elif b["like"]:
         if b["like"]["rough"]:
             b = b | {"like": b["like"] | {"index": f"≈{b['like']['index']}"}}

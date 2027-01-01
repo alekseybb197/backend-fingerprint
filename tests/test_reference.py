@@ -261,7 +261,8 @@ def test_run_report_first_same_and_changed():
     assert (first["level"], first["before"]["runs"], first["claimed"]) == ("info", 0, None)
     same = about([run(1, 1, "a")], run(1, 2, "a"))
     assert same["before"]["like"]["band"] == "repeat" and same["claimed"] is None
-    assert "отвечает как раньше" in reference.render_run(same)
+    assert "та же модель, что в прошлых прогонах" in same["conclusion"]
+    assert "a / m [эта же пара, прошлых прогонов 1]" in reference.render_run(same) and "похожих нет" not in reference.render_run(same)
     changed = about([run(1, 1, "a"), run(1, 2, "a")], run(2, 3, "a"))
     assert changed["level"] == "warn" and "модель могла смениться" in changed["conclusion"]
 
@@ -420,6 +421,41 @@ def test_kin_is_named_before_nearer_foreign_model():
     assert "похожих нет, ближайшая:" in reference.render_run(about([foreign], real(3, "airu", "minimal", 1.0, LONG, canonical="g-4")))
 
 
+def test_repeat_of_pair_is_not_called_unfound():
+    """Повтор gpt-oss-120b у того же провайдера: сходство 100, а отчёт писал «похожих нет»."""
+    data = [real(1, "kl", "minimal", 1.0, LONG), real(2, "x", "minimal", 1.0, "ZXQ 12345 !!", canonical="n", tokens=7)]
+    r = about(data, real(3, "kl", "minimal", 1.0, LONG))
+    assert r["level"] == "info" and "независимо подтвердить нечем" in r["conclusion"] and "ближайшая из чужих" not in r["conclusion"]
+    assert r["own"]["band"] == "repeat" and r["claimed"] is None  # сам себя провайдер не подтверждает
+    pair, = report([*data, real(3, "kl", "minimal", 1.0, LONG)], "m")["providers"]
+    assert "та же модель, что в прошлых прогонах" in pair["judgement"]["conclusion"]
+    # Доверенная пара и так сверяется с собой: второй раз в списке её нет.
+    home = [real(n, "home", "off", 0.0, SHORT, trusted=True) for n in (1, 2)]
+    assert "эта же пара" not in reference.render_run(about(home[:1], home[1]))
+
+
+def test_short_run_id(tmp_path, capsys):
+    db = database_path(tmp_path)
+    ids = ["a-20270101T000000Z-aaaaaa", "b-20270101T000000Z-bbbbbb", "c-20270101T000000Z-bbbbbb", "свой-id"]
+    with ObservationStore(db) as store:
+        for n, i in enumerate(ids):
+            fp = snap(1, n + 1)
+            fp.id, fp.created_at = i, f"2027-01-01T00:00:0{n}Z"
+            put(store, tmp_path, fp, "p")
+        assert [store.resolve_run(x) for x in ("aaaaaa", "AAAAAA", ids[1], "свой-id", "last")] == [ids[0], ids[0], ids[1], ids[3], ids[3]]
+        with pytest.raises(StorageError, match="несколько прогонов.*b-2027.*c-2027"):
+            store.resolve_run("bbbbbb")
+        with pytest.raises(StorageError, match="команда history"):
+            store.resolve_run("cccccc")
+    lib = ["--library", str(tmp_path)]
+    assert cli.main(["history", "m", *lib]) == 0
+    out = capsys.readouterr().out
+    assert "  aaaaaa  " in out and "  свой-id  " in out
+    assert cli.main(["report", "--run", "aaaaaa", *lib]) == cli.main(["library", "trust", "aaaaaa", *lib]) == 0
+    with ObservationStore(db) as store:
+        assert [r["id"] for r in store.runs() if r["trusted"]] == [ids[0]]
+
+
 def test_custom_suite_keeps_strict_hashes():
     fp = real(1, "home", "off", 0.0, SHORT).fp
     fp.probe_hashes = {"smp:своя": bound_hash("своя проба", fp.context_sha256), "base:baseline": "b"}
@@ -478,7 +514,7 @@ def test_cli_collect_prints_report_and_report_run(tmp_path, monkeypatch, capsys)
     assert collect(root, suite, "--probe-fraction", "1") == 0
     assert "в базе нет снимков с общими пробами" in capsys.readouterr().out
     assert collect(root, suite, "--probe-fraction", "1") == 0
-    assert "прошлые прогоны этой пары (1): сходство" in capsys.readouterr().out
+    assert "[эта же пара, прошлых прогонов 1]" in capsys.readouterr().out
     assert collect(root, suite, "--probe-fraction", "1", "--no-report") == 0
     assert "сходство с накопленными" not in capsys.readouterr().out
     lib = ["--library", str(root / "fingerprints")]
