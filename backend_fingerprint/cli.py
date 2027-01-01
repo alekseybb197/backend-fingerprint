@@ -9,12 +9,14 @@ import os
 import random
 import re
 import secrets
+import sqlite3
 import sys
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 
-from backend_fingerprint import __version__, consensus, history, reference, stats, summary, template
+from backend_fingerprint import __version__, consensus, history, migrations, reference, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -223,7 +225,7 @@ def _library_pack(a: argparse.Namespace) -> int:
     path = database_path(a.library)
     if not path.is_file():
         raise CLIError(f"журнала нет: {path}")
-    with ObservationStore(path) as store:
+    with ObservationStore(path, warn=_warn) as store:
         n = store.pack()
     print(f"{path}: добавлено снимков {n['added']}, уже было {n['present']}")
     if n["missing"] or n["changed"]:
@@ -408,7 +410,86 @@ def _open_store(a: argparse.Namespace, *, write: bool = False) -> ObservationSto
     path = database_path(a.library)
     if not path.is_file():
         raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
-    return ObservationStore(path, copy=Path(a.library).is_file() and not write)
+    if write:
+        return ObservationStore(path, warn=_warn)
+    version = migrations.stored_version(path)
+    if outdated := version < migrations.SCHEMA_VERSION:
+        _warn(f"схема базы {version}, нужна {migrations.SCHEMA_VERSION}: читаю обновлённую копию в памяти, файл не изменён. "
+              "Обновить базу: db migrate")
+    return ObservationStore(path, copy=outdated or Path(a.library).is_file())
+
+
+def _warn(text: str) -> None:
+    print(f"предупреждение: {text}", file=sys.stderr)
+
+
+def _db(a: argparse.Namespace) -> int:
+    path = database_path(a.library)
+    if a.dcmd == "restore":
+        r = migrations.restore(path, Path(a.copy))
+        print(f"{path}: возвращена копия со схемой {r['version']}, прогонов {r['runs']}")
+        if r["saved"]:
+            print(f"прежняя база сохранена: {r['saved']}")
+        if r["lost"]:
+            _warn(f"в копии нет прогонов, которые были в базе ({len(r['lost'])}): {', '.join(r['lost'][:5])}"
+                  + (" …" if len(r["lost"]) > 5 else ""))
+        if r["version"] < migrations.SCHEMA_VERSION:
+            print("эта версия программы снова обновит базу при первой записи")
+        return 0
+    if not path.is_file():
+        raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
+    if a.dcmd == "status":
+        return _db_status(path, a.json)
+    version = migrations.stored_version(path)
+    if version == migrations.SCHEMA_VERSION:
+        print(f"{path}: схема {version}, обновление не требуется")
+        return 0
+    with ObservationStore(path, copy=a.dry_run, warn=_warn) as store:
+        runs = len(store.runs())
+        print(f"{path}: " + (f"проверка на копии прошла, схема {version} → {migrations.SCHEMA_VERSION}, прогонов {runs}; "
+                            "файл не изменён" if a.dry_run else
+                            f"схема {version} → {migrations.SCHEMA_VERSION}, прогонов {runs}"))
+        if not a.dry_run and any(m["reference"] is None and any(x["runs"] for x in m["aliases"]) for m in store.models()):
+            print("эталоны части моделей ещё не рассчитаны: models rebuild")
+    return 0
+
+
+def _db_status(path: Path, as_json: bool) -> int:
+    info: dict[str, Any] = {"path": str(path), "required": migrations.SCHEMA_VERSION, "version": None, "pending": [],
+                            "history": [], "problems": [],
+                            "backups": [{"file": p.name, "bytes": p.stat().st_size} for p in migrations.backups(path)]}
+    try:
+        db = migrations.open_read_only(path)
+        try:
+            state = migrations.inspect_version(db, path)
+            info |= {"version": state.version, "history": state.history,
+                     "pending": [{"version": m.version, "name": m.name} for m in state.pending],
+                     "problems": [] if state.empty else migrations.problems(db, state.version)}
+        finally:
+            db.close()
+    except (StorageError, sqlite3.Error) as e:
+        info["problems"] = [str(e)]
+    if as_json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 1 if info["problems"] else 0
+    print(f"база: {path}")
+    if info["version"] is not None:
+        print(f"схема: {info['version']}, программе нужна {info['required']}"
+              + ("" if info["pending"] else " — обновление не требуется"))
+    for h in info["history"]:
+        when = f"{h['applied_at']}, программа {h['app_version']}" if h["applied_at"] else "до появления истории"
+        print(f"  {h['version']}. {h['name']}: {when}" + (f", копия {h['backup']}" if h["backup"] else ""))
+    for m in info["pending"]:
+        print(f"  {m['version']}. {m['name']}: ожидает")
+    if info["pending"]:
+        print("обновится при первой записи или командой db migrate; проверить заранее: db migrate --dry-run")
+    for text in info["problems"]:
+        print(f"❗ {text}")
+    if info["version"] is not None and not info["problems"]:
+        print("целостность: в порядке")
+    for b in info["backups"]:
+        print(f"копия: {b['file']}, {b['bytes'] / 1024:.0f} КБ")
+    return 1 if info["problems"] else 0
 
 
 def _report(a: argparse.Namespace) -> int:
@@ -454,7 +535,7 @@ def _library_trust(a: argparse.Namespace) -> int:
 def _library_import(a: argparse.Namespace) -> int:
     files = [f for p in map(Path, a.files) for f in (sorted(p.glob("*.json")) if p.is_dir() else [p])]
     models, failed, known = [], 0, 0
-    with ObservationStore(database_path(a.library)) as store:
+    with ObservationStore(database_path(a.library), warn=_warn) as store:
         for f in files:
             try:
                 name = store.import_file(f, a.provider, a.canonical)
@@ -686,6 +767,18 @@ def build_parser() -> argparse.ArgumentParser:
     lib_arg(mln)
     lib_arg(msub.add_parser("rebuild", help="пересчитать эталоны всех моделей"))
 
+    dbp = sub.add_parser("db", help="версия базы, обновление схемы и возврат из копии")
+    dsub = dbp.add_subparsers(dest="dcmd", required=True)
+    dst = dsub.add_parser("status", help="версия, история обновлений, целостность и копии")
+    dst.add_argument("--json", action="store_true")
+    lib_arg(dst)
+    dmi = dsub.add_parser("migrate", help="обновить схему; перед этим делается копия")
+    dmi.add_argument("--dry-run", action="store_true", help="выполнить на копии в памяти, файл не менять")
+    lib_arg(dmi)
+    dre = dsub.add_parser("restore", help="вернуть базу из копии; нынешняя тоже сохраняется")
+    dre.add_argument("copy", help="файл копии (.bak)")
+    lib_arg(dre)
+
     i = sub.add_parser("identify", help="найти ближайшие отпечатки в библиотеке (= library match)")
     i.add_argument("candidate")
     i.add_argument("--top", type=int, default=5)
@@ -783,6 +876,8 @@ def main(argv: list[str] | None = None) -> int:
             return _family(a)
         if a.cmd == "consensus":
             return _consensus(a)
+        if a.cmd == "db":
+            return _db(a)
         if a.cmd == "report":
             return _report(a)
         if a.cmd == "models":

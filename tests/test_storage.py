@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 import zlib
 
 import pytest
@@ -171,10 +172,22 @@ def recorded(tmp_path, names=("one", "two")):
     return database_path(tmp_path), files
 
 
-def downgrade(path):
-    with sqlite3.connect(path) as db:
-        db.execute("DROP TABLE snapshots")
-        db.execute("PRAGMA user_version=1")
+# Что добавил каждый шаг: базы прежних версий получаются обратным ходом.
+UNDO = {
+    4: "DROP TABLE schema_migrations;",
+    3: "DROP TABLE model_evaluations; DROP TABLE reference_runs; DROP TABLE model_references;"
+       "ALTER TABLE runs DROP COLUMN alias; ALTER TABLE runs DROP COLUMN trust_note;"
+       "ALTER TABLE model_aliases DROP COLUMN variant; ALTER TABLE model_aliases DROP COLUMN manual;",
+    2: "DROP TABLE snapshots;",
+}
+
+
+def downgrade(path, version=1):
+    with closing(sqlite3.connect(path)) as db:
+        current = db.execute("PRAGMA user_version").fetchone()[0]
+        for step in range(current, version, -1):
+            db.executescript(UNDO[step])
+        db.execute(f"PRAGMA user_version={version}")
 
 
 def test_database_alone_is_a_library(tmp_path):

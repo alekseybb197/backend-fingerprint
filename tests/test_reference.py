@@ -14,7 +14,7 @@ from backend_fingerprint.compare import Thresholds
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, canonical_model
 from backend_fingerprint.reference import Run, assess, build, corrected, pool, report, resemblance
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path
-from test_storage import _cli_root
+from test_storage import _cli_root, downgrade
 
 PROMPTS = [f"p{n}" for n in range(14)]
 
@@ -279,18 +279,10 @@ def test_link_applies_to_future_providers_unless_limited(tmp_path):
             store.link_model("zzz", "m")
 
 
-V2 = """
-DROP TABLE model_evaluations; DROP TABLE reference_runs; DROP TABLE model_references;
-ALTER TABLE runs DROP COLUMN alias; ALTER TABLE runs DROP COLUMN trust_note;
-ALTER TABLE model_aliases DROP COLUMN variant; ALTER TABLE model_aliases DROP COLUMN manual;
-PRAGMA user_version=2;
-"""
-
-
 def as_v2(path, names):
     """База прежней версии: каноническим именем служило имя у провайдера."""
+    downgrade(path, 2)
     with closing(sqlite3.connect(path)) as db, db:
-        db.executescript(V2)
         for alias, name in names.items():
             db.execute("INSERT OR IGNORE INTO models(canonical_name) VALUES (?)", (name,))
             model_id = db.execute("SELECT id FROM models WHERE canonical_name=?", (name,)).fetchone()[0]
