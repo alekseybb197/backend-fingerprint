@@ -17,15 +17,14 @@ from typing import Any, Callable, Iterable
 
 import numpy as np
 
-from backend_fingerprint import integrity, likeness, numbers, stats, summary
-from backend_fingerprint.collector import bind_request_context
+from backend_fingerprint import conditions, integrity, likeness, numbers, stats, summary
 from backend_fingerprint.compare import Thresholds, _common, compare, fingerprint_distance
 from backend_fingerprint.consensus import _cliques
 from backend_fingerprint.family import SERVER_DEPENDENT
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, LatencyStats, build_alias
 from backend_fingerprint.storage import ObservationStore, StaleReference, StorageError
 
-METHOD = 3             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
+METHOD = 4             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
 MIN_PROVIDERS = 3      # меньшее число провайдеров большинства не образует
 MAX_RUNS = 5           # последних ответов источника на одну пробу: старые описывают прежнее состояние провайдера
 MAX_TEXTS, MAX_REPEATS = 48, 6  # семплов и повторов logprobs на пробу от одного источника
@@ -65,6 +64,13 @@ class Run:
     canonical: str
     variant: str = ""
     trusted: bool = False
+
+    def __post_init__(self) -> None:
+        self.fp = conditions.by_observation(self.fp)
+
+    @property
+    def state(self) -> str:
+        return conditions.state(self.fp)
 
     @property
     def source(self) -> tuple[str, str]:
@@ -218,19 +224,10 @@ def evidence(c: Fingerprint, r: Fingerprint, th: Thresholds) -> dict[str, list[s
     return out
 
 
-MODE_TEXT = {"off": "выключены", "minimal": "сокращены", "as-is": "не менялись"}
-# Условия сбора без своего extra_body: для них известно, что отличается только режим рассуждений.
-MODE_CONTEXTS = {bind_request_context({}, {}, mode=m)[1]: m for m in MODE_TEXT}
-
-
 def across_modes(a: Fingerprint, b: Fingerprint) -> dict[str, Any] | None:
-    """Что можно сказать о снимках, снятых в разных режимах рассуждений.
-
-    Ответы зависят от режима и не сравниваются. Число токенов в запросе от него не зависит, поэтому токенизатор
-    сверить можно. None — режимы одинаковые или условия различаются чем-то ещё.
-    """
-    modes = [MODE_CONTEXTS.get(fp.context_sha256) for fp in (a, b)]
-    if None in modes or modes[0] == modes[1]:
+    """Что известно о снимках, в одном из которых модель рассуждала, а в другом нет. None — поведение одинаковое."""
+    modes = [conditions.state(fp) for fp in (a, b)]
+    if conditions.UNKNOWN in modes or modes[0] == modes[1]:
         return None
     out: dict[str, Any] = {"mode": modes[0], "other_mode": modes[1]}
     ids = sorted(a.tokenizer_deltas.keys() & b.tokenizer_deltas.keys()) if a.suite_sha256 == b.suite_sha256 else []
@@ -246,7 +243,7 @@ def _latest(runs: Iterable[Run]) -> Fingerprint | None:
 
 
 def _modes(x: dict[str, Any]) -> str:
-    return f"здесь рассуждения {MODE_TEXT[x['mode']]}, там {MODE_TEXT[x['other_mode']]}"
+    return conditions.difference(x["mode"], x["other_mode"])
 
 
 def _across_lines(x: dict[str, Any], indent: str) -> list[str]:
@@ -259,9 +256,7 @@ def _across_lines(x: dict[str, Any], indent: str) -> list[str]:
         if abs(x.get("extra_tokens", 0)) > MODE_TOKENS:
             text += f"; каждый запрос {'длиннее' if x['extra_tokens'] > 0 else 'короче'} на {abs(x['extra_tokens'])} токенов"
         lines.append(text)
-    target = "minimal" if "minimal" in (x["mode"], x["other_mode"]) else "as-is"
-    who = "эталон" if x["mode"] == target else "эту пару"
-    lines.append(f"{indent}чтобы сравнить ответы, снимите {who} в том же режиме: collect … --thinking {target}")
+    lines.append(f"{indent}для точного сравнения снимите доверенную модель в обоих режимах: collect … --thinking both")
     return lines
 
 
@@ -499,26 +494,31 @@ def assess(ref: Reference, runs: list[Run], th: Thresholds | None = None) -> dic
 
 
 def rank(mine: Fingerprint, others: Iterable[list[Run]], canonical: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Все остальные пары по убыванию сходства с mine: сравнимые и, отдельно, снятые в другом режиме рассуждений."""
+    """Все остальные пары по убыванию сходства с mine: снятые в тех же условиях и, отдельно, грубые оценки по остальным."""
     exact, roughly = [], []
     for rows in others:
         other = pool([[r.fp for r in rows]], rows[0].canonical, like=mine)
-        item = {"provider": rows[0].provider, "alias": rows[0].source[1], "canonical": rows[0].canonical, "variant": rows[0].variant,
-                "runs": len(rows), "trusted": any(r.trusted for r in rows), "same_model": rows[0].canonical == canonical}
-        if like := likeness.likeness(mine, other):
-            exact.append(item | like)
-        elif across := across_modes(mine, other):
-            roughly.append(item | (likeness.rough(mine, other) or {"distance": None}) | {"across": across})
-    exact.sort(key=lambda x: (-x["index"], not x["same_model"], x["alias"], x["provider"]))
-    roughly.sort(key=lambda x: (x["distance"] is None, x["distance"] or 0, x["alias"], x["provider"]))
-    return exact, roughly
+        like = likeness.likeness(mine, other) or likeness.rough(mine, other)
+        if like:
+            item = {"provider": rows[0].provider, "alias": rows[0].source[1], "canonical": rows[0].canonical, "variant": rows[0].variant,
+                    "runs": len(rows), "trusted": any(r.trusted for r in rows), "same_model": rows[0].canonical == canonical,
+                    "state": rows[-1].state}
+            (roughly if like["rough"] else exact).append(item | like)
+    for rows in (exact, roughly):  # сверенные только по токенизатору — в конце
+        rows.sort(key=lambda x: (not x["signals"], -x["index"], not x["same_model"], x["alias"], x["provider"]))
+    # Пара, снятая и в тех же условиях, и в других, оценивается по точному сравнению.
+    best: dict[tuple[str, str], dict[str, Any]] = {}
+    for x in roughly:
+        best.setdefault((x["provider"], x["alias"]), x)
+    done = {(x["provider"], x["alias"]) for x in exact}
+    return exact, [x for k, x in best.items() if k not in done]
 
 
 def _sets(runs: Iterable[Run]) -> list[list[Run]]:
-    """Прогоны по парам «провайдер + модель» и условиям сбора: режимы не смешиваются."""
+    """Прогоны по парам «провайдер + модель» и поведению: рассуждения и прямые ответы не смешиваются."""
     out: dict[tuple[str, ...], list[Run]] = {}
     for r in sorted(runs, key=lambda r: (r.fp.created_at, r.fp.id)):
-        out.setdefault((*r.source, r.canonical, r.fp.context_sha256), []).append(r)
+        out.setdefault((*r.source, r.canonical, r.state), []).append(r)
     return list(out.values())
 
 
@@ -532,53 +532,84 @@ def judge(mine: list[Run], runs: list[Run]) -> dict[str, Any]:
     others = _sets(r for r in runs if r.fp.id not in ids and not r.unusable
                    and (r.trusted or (r.source, r.canonical) != (source, canonical)))
     best: dict[str, Any] | None = None
+    weight: tuple[bool, ...] = ()
     # Пара могла быть снята в разных режимах; важнее тот, в котором есть с чем сверить заявленное имя.
     for rows in reversed(_sets(r for r in mine if not r.unusable) or _sets(mine)):
         fp = pool([[r.fp for r in rows]], canonical)
         exact, roughly = rank(fp, others, canonical)
-        own = [x for x in exact if x["same_model"]]
-        # Заявленное имя проверяется по доверенному эталону; без него — по другим провайдерам.
-        claimed = max(own, key=lambda x: (x["trusted"], x["index"]), default=None)
-        found = {"ranking": exact, "rough": roughly, "claimed": claimed,
+        own = [x for x in exact + roughly if x["same_model"]]
+        # Заявленное имя проверяется в одинаковых условиях, если это возможно, и лучше по доверенному прогону.
+        claimed = max(own, key=lambda x: (not x["rough"], x["trusted"], x["index"]), default=None)
+        found = {"ranking": exact, "rough": roughly, "claimed": claimed, "state": rows[-1].state,
                  "models": len({x["canonical"] for x in exact if not x["same_model"]})}
-        if best is None or (claimed and not best["claimed"]) or (exact and not best["ranking"]):
-            best = found
+        score = (bool(claimed and not claimed["rough"]), bool(claimed), bool(exact), bool(roughly))
+        if best is None or score > weight:
+            best, weight = found, score
     level, text = _conclude(best)
     return best | {"level": level, "conclusion": text}
 
 
 def _conclude(r: dict[str, Any]) -> tuple[str, str]:
-    """Вывод о заявленном имени. Уровни: ok — подтверждается, info — сказать нельзя, warn — противоречие."""
+    """Вывод о заявленном имени. Уровни: ok — подтверждается, likely — не противоречит, но сверено грубо,
+    info — сказать нельзя, warn — противоречие."""
     claimed = r["claimed"]
     top = next((x for x in r["ranking"] if not x["same_model"]), None)
-    name = f"{top['canonical']} ({top['provider']}), сходство {top['index']} из 100" if top else ""
+    near = top if top and top["band"] in ("repeat", "sibling") else None  # на неё действительно похоже
+    hint = next((x for x in r["rough"] if not x["same_model"]), None)
+
+    def name(x: dict[str, Any]) -> str:
+        return f"{x['canonical']} ({x['provider']}), сходство {'≈' if x['rough'] else ''}{x['index']} из 100"
+
     if claimed is None:
-        if top and top["band"] in ("repeat", "sibling"):
-            return "info", f"заявленную модель сверить не с чем; больше всего похожа на {name}"
-        if top:
-            return "info", f"заявленную модель сверить не с чем; близких моделей в базе нет, ближайшая — {name}"
-        if across := next((x["across"] for x in r["rough"] if x["same_model"]), None):
-            return "info", f"точного сравнения нет: режимы разные, {_modes(across)}"
+        if near:
+            return "info", f"заявленную модель сверить не с чем; больше всего похожа на {name(near)}"
+        if hint and hint["band"] == "family":
+            return "info", f"заявленную модель сверить не с чем; семейство, похоже, как у {name(hint)}"
+        if top or hint:
+            return "info", f"заявленную модель сверить не с чем; близких моделей в базе нет, ближайшая — {name(top or hint)}"
         return "info", "сверить не с чем: в базе нет снимков с общими пробами"
+    whose = "эталоном" if claimed["trusted"] else f"этой моделью у {claimed['provider']}"
+    if claimed["rough"]:
+        return _conclude_roughly(claimed, near, whose, name, hint, r["state"])
     score = f"сходство {claimed['index']} из 100"
     if set(claimed["signals"]) == {"numbers"}:
         score += " (только по любимым числам)"
-    whose = "эталоном" if claimed["trusted"] else f"этой моделью у {claimed['provider']}"
     rival = top if top and top["index"] > claimed["index"] + RIVAL_MARGIN else None
     if claimed["band"] in ("repeat", "sibling"):
         text = f"похоже на заявленную модель, {score} с {whose}"
         if rival:
-            return "info", f"{text}, но ещё ближе {name}"
-        if top and top["band"] in ("repeat", "sibling"):
-            text += f"; от {top['canonical']} ({top['index']}) этим методом не отделить"
+            return "info", f"{text}, но ещё ближе {name(rival)}"
+        if near:
+            text += f"; от {near['canonical']} ({near['index']}) этим методом не отделить"
         return "ok", text
-    if rival and rival["band"] in ("repeat", "sibling"):
-        return "warn", f"противоречит заявленному: {score} с {whose}, зато похожа на {name}"
+    if rival and near:
+        return "warn", f"противоречит заявленному: {score} с {whose}, зато похожа на {name(rival)}"
     if claimed["band"] == "relative":
         return "warn", f"похожа на родственную модель, а не на заявленную: {score} с {whose}"
     if not claimed["trusted"]:  # два провайдера расходятся, и кто из них прав, неизвестно
         return "warn", f"расходится с {whose}: {score}; какая из двух настоящая, без доверенного прогона не видно"
     return "warn", f"противоречит заявленному: {score} с {whose}; похожей модели в базе нет"
+
+
+def _conclude_roughly(claimed: dict[str, Any], near: dict[str, Any] | None, whose: str, name: Callable[[dict[str, Any]], str],
+                      hint: dict[str, Any] | None, state: str) -> tuple[str, str]:
+    """Заявленная модель есть только в другом режиме: семейство проверить можно, точную модель нет."""
+    score = f"сходство ≈{claimed['index']} из 100 с {whose}"
+    if claimed["signals"]:
+        why = conditions.difference(state, claimed["state"])
+    else:
+        why = "ответов для сравнения нет, сверен только токенизатор"
+    if claimed["band"] == "other":
+        text = f"противоречит заявленному: другое семейство, {score}"
+        return "warn", f"{text}; похожа на {name(near)}" if near else text
+    if near:
+        return "info", f"похожа на {name(near)}; заявленную сверить можно только грубо, {score} ({why})"
+    if claimed["band"] == "unsure":
+        return "info", f"неясно, та ли модель: {score} ({why})"
+    text = f"заявленному не противоречит: семейство то же, {score} ({why})"
+    if hint and hint["band"] == "family" and claimed["signals"]:
+        text += f"; от {hint['canonical']} (≈{hint['index']}) так не отличить"
+    return "likely", text
 
 
 # --- журнал и отчёт ---------------------------------------------------------
@@ -633,7 +664,7 @@ def run_report(runs: list[Run], run_id: str, th: Thresholds | None = None) -> di
     current = next(r for r in runs if r.fp.id == run_id)
     past = [r for r in runs if r.fp.id != run_id and not r.unusable]
     out: dict[str, Any] = {"run": run_id, "model": current.canonical, "provider": current.provider, "alias": current.source[1],
-                           "variant": current.variant, "unusable": current.unusable} | judge([current], runs)
+                           "variant": current.variant, "unusable": current.unusable, "mixed": conditions.mixed(current.fp)} | judge([current], runs)
     if current.unusable:
         out["level"], out["conclusion"] = "warn", f"снимок ненадёжен ({current.unusable}); {out['conclusion']}"
 
@@ -642,7 +673,7 @@ def run_report(runs: list[Run], run_id: str, th: Thresholds | None = None) -> di
     if same_pair:
         base = pool([[r.fp for r in same_pair]], current.canonical, like=current.fp)
         mine = pool([[current.fp]], current.canonical, like=base)
-        before |= {"like": likeness.likeness(mine, base), "serving": evidence(mine, base, th)["serving"]}
+        before |= {"like": likeness.likeness(mine, base) or likeness.rough(mine, base), "serving": evidence(mine, base, th)["serving"]}
     out["before"] = before
     if before["like"] and before["like"]["band"] in ("relative", "other"):
         out["level"] = "warn"
@@ -713,7 +744,7 @@ def report(runs: list[Run], canonical: str, th: Thresholds | None = None) -> dic
         "providers": pairs, "similar": similar, "not_comparable": len(others) - len(similar)}
 
 
-RUN_ICONS = {"ok": "✅", "info": "❔", "warn": "❗"}
+RUN_ICONS = {"ok": "✅", "likely": "🟡", "info": "❔", "warn": "❗"}
 SIGNALS = {"logprobs": "вероятности токенов", "mmd": "тексты ответов", "numbers": "любимые числа", "tokenizer": "токенизатор",
            "template": "шаблон чата", "overhead": "лишние токены в запросе", "samples": "тексты", "behavior": "стиль"}
 def _names(codes: list[str]) -> str:
@@ -723,30 +754,26 @@ def _names(codes: list[str]) -> str:
 def _item(x: dict[str, Any]) -> str:
     """Строка списка сходства: индекс, кто это и чем измерено."""
     notes = [t for t, on in (("заявленная модель", x["same_model"]), ("доверенный", x["trusted"])) if on]
-    signals = ", ".join(f"{SIGNALS[k]} {v:.3f}" for k, v in x["signals"].items())
-    if x["tokenizer_different"] >= MIN_TOKENIZER_DIFF:
-        signals += f", токенизатор разошёлся в {x['tokenizer_different']} из {x['tokenizer_total']} проб"
+    signals = [f"{SIGNALS[k]} {v:.3f}" for k, v in x["signals"].items()]
+    if x["rough"] and x["tokenizer_total"]:
+        signals.append(f"токенизатор сходится в {x['tokenizer_total'] - x['tokenizer_different']} из {x['tokenizer_total']} проб")
+    elif x["tokenizer_different"] >= MIN_TOKENIZER_DIFF:
+        signals.append(f"токенизатор разошёлся в {x['tokenizer_different']} из {x['tokenizer_total']} проб")
     note = f" [{', '.join(notes)}]" if notes else ""
-    return (f"{x['index']:3d}  {x['provider']} / {x['alias']}{note} — "
-            f"{likeness.BAND_TEXT[x['band']]} ({signals})")
+    return (f"{('≈' if x['rough'] else '') + str(x['index']):>4}  {x['provider']} / {x['alias']}{note} — "
+            f"{likeness.BAND_TEXT[x['band']]} ({', '.join(signals)})")
 
 
 def _judgement(j: dict[str, Any], top: int, indent: str) -> list[str]:
     lines = []
-    if j["ranking"]:
+    shown = sorted(j["ranking"] + j["rough"], key=lambda x: (not x["signals"], -x["index"]))[:top]
+    if j["claimed"] and j["claimed"] not in shown:  # заявленная модель видна всегда
+        shown.append(j["claimed"])
+    if shown:
         lines.append(f"{indent}на что похожа:")
-        shown = j["ranking"][:top]
-        if j["claimed"] and j["claimed"] not in shown:  # заявленная модель видна всегда
-            shown.append(j["claimed"])
         lines += [f"{indent}  {_item(x)}" for x in shown]
-        if not j["models"]:
-            lines.append(f"{indent}  других моделей в этом режиме в базе нет: сравнить, что ближе, не с чем")
-    hints = [x for x in j["rough"] if x["distance"] is not None]
-    if hints and not j["claimed"]:
-        lines.append(f"{indent}грубо, снимки в другом режиме рассуждений:")
-        shown = hints[:top] + [x for x in hints[top:] if x["same_model"]][:1]  # заявленная модель видна всегда
-        lines += [f"{indent}  {x['provider']} / {x['alias']}{' [заявленная модель]' if x['same_model'] else ''}: {x['text']}"
-                  f" (тексты {x['distance']:.2f})" for x in shown]
+        if j["ranking"] and not j["models"]:
+            lines.append(f"{indent}  других моделей в тех же условиях в базе нет: сравнить, что ближе, можно только грубо")
     return lines
 
 
@@ -780,7 +807,7 @@ def render(r: dict[str, Any], top: int = 5) -> str:
         lines += _judgement(j, 3, "       ")
         e = p["evidence"]
         lines += _facts(e, p["variant"], builds, j, "       ")
-        if p.get("across") and not j["claimed"]:
+        if p.get("across") and (not j["claimed"] or j["claimed"]["rough"]):
             lines += _across_lines(p["across"], "       ")
         for problem in p["problems"]:
             also = (f" [то же у {problem['other_models']} из {problem['other_models_checked']} других моделей провайдера]"
@@ -815,18 +842,23 @@ def render_run(r: dict[str, Any], top: int = 3) -> str:
     if not b["runs"]:
         lines.append("  прошлые прогоны этой пары: нет")
     elif b["like"]:
-        what = {"repeat": "отвечает как раньше", "sibling": "разброс больше обычного для повтора"}.get(
+        if b["like"]["rough"]:
+            b = b | {"like": b["like"] | {"index": f"≈{b['like']['index']}"}}
+        what = "сняты в других условиях" if b["like"]["rough"] else {"repeat": "отвечает как раньше", "sibling": "разброс больше обычного для повтора"}.get(
             b["like"]["band"], "отвечает иначе, чем раньше")
         lines.append(f"  прошлые прогоны этой пары ({b['runs']}): сходство {b['like']['index']} из 100, {what}"
                      + (f"; запрос обрабатывается иначе: {_names(b['serving'])}" if b["serving"] else ""))
     else:
         lines.append(f"  прошлые прогоны этой пары ({b['runs']}): сняты в других условиях")
+    if r["mixed"] is not None:
+        lines.append(f"  модель рассуждала в {r['mixed']:.0%} ответов: в прогоне смешаны два поведения, сходство занижено")
     if d := r["difference"]:
         builds = {x["variant"] for x in r["ranking"] if x["same_model"]}
         lines += _facts(d, r["variant"], builds, r, "  ")
-        if d["across"] and not r["claimed"]:
-            lines += _across_lines(d["across"], "  ")
-    if r["ranking"]:
+        if d["across"] and (not r["claimed"] or r["claimed"]["rough"]):
+            own = r["claimed"] and (r["claimed"]["provider"], r["claimed"]["alias"]) == (r["provider"], r["alias"])
+            lines += _across_lines(d["across"], "  ")[:-1 if own else None]  # сама доверенная пара советом не воспользуется
+    if r["ranking"] or r["rough"]:
         lines.append(f"  {likeness.LEGEND}")
     return "\n".join(lines)
 

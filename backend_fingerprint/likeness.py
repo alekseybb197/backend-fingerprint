@@ -28,13 +28,18 @@ BAND_TEXT = {
     "sibling": "та же модель в другой сборке или близкая модель того же поколения",
     "relative": "родственная модель, например соседнего поколения",
     "other": "другая модель",
+    "family": "похоже, то же семейство моделей",
+    "unsure": "неясно",
 }
 LEGEND = "шкала: 90–100 — как повторный прогон; 60–90 — та же модель в другой сборке или то же поколение; " \
-         "30–60 — соседнее поколение; меньше 30 — другая модель"
+         "30–60 — соседнее поколение; меньше 30 — другая модель; ≈ — грубо, условия разные"
 OTHER_TOKENIZER = 0.35  # доля разошедшихся проб токенизатора, при которой модель точно другая
 MIN_TEXT_PROBES, MIN_TEXTS, MIN_LOGPROBS, MIN_NUMBERS = 4, 4, 8, 8
-# Между снимками в разных режимах рассуждений верны только крайние случаи.
-ROUGH = ((0.30, "возможно, то же семейство"), (0.40, "неясно"), (9.0, "скорее другое семейство"))
+# Одна модель отвечает сразу, другой прогон сначала рассуждает: тексты расходятся и у одной модели, шкала грубее (ADR-0021).
+ROUGH_SCALE = ((0.0, 100), (0.018, 90), (0.075, 75), (0.15, 70), (0.25, 60), (0.32, 45), (0.40, 25), (0.55, 0))
+ROUGH_BANDS = ((55, "family"), (30, "unsure"), (-1, "other"))
+ONLY_TOKENIZER = {"family": 50, "other": 10}  # ответов нет, но число токенов известно
+SAME_TOKENIZER = 0.15
 
 
 def band(index: float) -> str:
@@ -64,6 +69,12 @@ def _numbers(a: Fingerprint, b: Fingerprint) -> float | None:
     return max(0.0, numbers.compare({i: a.number_answer(i) for i in ids}, {i: b.number_answer(i) for i in ids})["separation"])
 
 
+def _tokenizer(a: Fingerprint, b: Fingerprint) -> tuple[int, int]:
+    """Сколько проб токенизатора разошлось и сколько их всего."""
+    ids = [i for i in _common(a, b, "tok") if i in a.tokenizer_deltas and i in b.tokenizer_deltas and i not in SERVER_DEPENDENT]
+    return sum(a.tokenizer_deltas[i] != b.tokenizer_deltas[i] for i in ids), len(ids)
+
+
 def likeness(a: Fingerprint, b: Fingerprint) -> dict[str, Any] | None:
     """Сходство двух снимков в одинаковых условиях: индекс, ступень и расстояния. None — общих проб мало."""
     found = {"samples": _texts(a, b, _common(a, b, "smp")), "logprobs": _logprobs(a, b), "numbers": _numbers(a, b)}
@@ -72,15 +83,32 @@ def likeness(a: Fingerprint, b: Fingerprint) -> dict[str, Any] | None:
         return None
     total = sum(WEIGHTS[k] for k in signals)
     index = sum(WEIGHTS[k] * float(np.interp(v, *zip(*SCALE[k]))) for k, v in signals.items()) / total
-    ids = [i for i in _common(a, b, "tok") if i in a.tokenizer_deltas and i in b.tokenizer_deltas and i not in SERVER_DEPENDENT]
-    lost = [i for i in ids if a.tokenizer_deltas[i] != b.tokenizer_deltas[i]]
-    if len(ids) >= 8 and len(lost) >= OTHER_TOKENIZER * len(ids):
+    lost, total_tok = _tokenizer(a, b)
+    if total_tok >= 8 and lost >= OTHER_TOKENIZER * total_tok:
         index = min(index, 25.0)
     return {"index": round(index), "band": band(index), "signals": {k: round(v, 4) for k, v in signals.items()},
-            "tokenizer_different": len(lost), "tokenizer_total": len(ids)}
+            "tokenizer_different": lost, "tokenizer_total": total_tok, "rough": False}
 
 
 def rough(a: Fingerprint, b: Fingerprint) -> dict[str, Any] | None:
-    """Грубая оценка для разных режимов рассуждений: только тексты и только крайние случаи."""
-    distance = _texts(a, b, sorted(a.samples.keys() & b.samples.keys()))
-    return None if distance is None else {"distance": round(distance, 4), "text": next(t for top, t in ROUGH if distance < top)}
+    """Грубое сходство, когда одинаковых условий нет: тексты по своей шкале и токенизатор, который от режима не зависит.
+
+    Семейство так различить можно, поколения внутри семейства нельзя.
+    """
+    distance = _texts(a, b, sorted(a.samples.keys() & b.samples.keys())) if a.suite_name == b.suite_name else None
+    lost, total = _tokenizer(a, b)
+    other = total >= 8 and lost >= OTHER_TOKENIZER * total
+    same = total >= 8 and lost <= SAME_TOKENIZER * total
+    if distance is not None:
+        index = float(np.interp(distance, *zip(*ROUGH_SCALE)))
+        index = min(index, 20.0) if other else index
+        name = next(name for low, name in ROUGH_BANDS if index >= low)
+        if name == "other" and same:  # тексты разошлись, но токенизатор тот же: обвинять рано, это бывает у дообученной модели
+            name = "unsure"
+    elif other or same:
+        name = "other" if other else "family"
+        index = ONLY_TOKENIZER[name]
+    else:
+        return None
+    return {"index": round(index), "band": name, "signals": {} if distance is None else {"samples": round(distance, 4)},
+            "tokenizer_different": lost, "tokenizer_total": total, "rough": True}

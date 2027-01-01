@@ -148,7 +148,7 @@ def build(fp: Fingerprint) -> dict[str, Any]:
         used = c.get("thinking_tokens") or {}
         if None not in used.values() and used and used["minimal"] >= used["default"]:
             thinking = "рассуждения не отключаются, параметр сокращения не подействовал"
-        add("warn", "thinking_stays", f"{thinking}: семплы несопоставимы со снимками без рассуждений")
+        add("warn", "thinking_stays", f"{thinking}: со снимками без рассуждений сравнение только грубое")
     elif mode == "as-is":
         thinking = f"режим не менялся, рассуждение в {share:.0%} ответов" if share is not None else "режим не менялся"
     else:

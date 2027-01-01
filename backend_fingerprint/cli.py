@@ -16,7 +16,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from backend_fingerprint import __version__, consensus, history, migrations, reference, stats, summary, template
+from backend_fingerprint import __version__, conditions, consensus, history, migrations, reference, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -28,7 +28,7 @@ from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_mode
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.progress import Display
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path, damaged_measurements, full_files, read_fingerprints, record_run
-from backend_fingerprint.thinking import ThinkingError
+from backend_fingerprint.thinking import ThinkingError, user_controls_thinking
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
 
@@ -92,17 +92,22 @@ def _resolve_endpoint(a: argparse.Namespace) -> tuple[str, str, str | None, list
     return route.base_url, route.model, route.api_key, warnings, route.backend.name
 
 
-def _endpoint_args(a: argparse.Namespace):
-    try:
-        suite = load_suite(a.suite).subset(a.probe_fraction, random.Random(secrets.randbits(64)))
-    except (ValueError, FileNotFoundError) as e:
-        raise CLIError(str(e)) from None
+def _extra_body(a: argparse.Namespace) -> dict | None:
     try:
         extra = json.loads(a.extra_body) if a.extra_body else None
     except ValueError as e:
         raise CLIError(f"--extra-body: невалидный JSON: {e}") from None
     if extra is not None and not isinstance(extra, dict):
         raise CLIError("--extra-body должен быть JSON-объектом")
+    return extra
+
+
+def _endpoint_args(a: argparse.Namespace):
+    try:
+        suite = load_suite(a.suite).subset(a.probe_fraction, random.Random(secrets.randbits(64)))
+    except (ValueError, FileNotFoundError) as e:
+        raise CLIError(str(e)) from None
+    extra = _extra_body(a)
     if getattr(a, "no_agent", False):
         suite.agent = None
     if getattr(a, "no_numbers", False):
@@ -128,6 +133,26 @@ def _canonical_arg(raw: str) -> str:
 
 
 async def _collect(a: argparse.Namespace) -> int:
+    if a.thinking != "both":
+        await _collect_one(a, a.thinking)
+        return 0
+    if a.out and not (Path(a.out).is_dir() or a.out.endswith(("/", os.sep))):
+        raise CLIError("--thinking both снимает два прогона: в --out нужен каталог, а не файл")
+    if user_controls_thinking(_extra_body(a) or {}):
+        raise CLIError("--thinking both несовместим с режимом рассуждений в --extra-body")
+    print("прогон 1 из 2: без рассуждений, если их можно отключить")
+    first = await _collect_one(a, "auto")
+    if conditions.state(first) == conditions.THINKS:
+        print("\nпрогон 2 не нужен: рассуждения здесь не отключаются, модель уже снята с ними")
+    elif first.collection.get("thinking_via") == "не требуется":
+        print("\nпрогон 2 не нужен: модель и без параметров отвечает сразу")
+    else:
+        print("\nпрогон 2 из 2: с рассуждениями")
+        await _collect_one(a, "minimal")
+    return 0
+
+
+async def _collect_one(a: argparse.Namespace, thinking: str) -> Fingerprint:
     suite, base_url, model, api_key, extra, provider = _endpoint_args(a)
     a.label = a.label or default_label(provider, model)
     db_path = database_path(_library_dir(a))
@@ -144,7 +169,7 @@ async def _collect(a: argparse.Namespace) -> int:
             async with Display(enabled=not a.quiet) as display:
                 with display.track() as track:
                     fp = await collect(client, suite, label=a.label, trusted=a.trusted,
-                                       concurrency=a.concurrency, thinking=a.thinking,
+                                       concurrency=a.concurrency, thinking=thinking,
                                        recheck=not a.no_recheck, run_id=run_id, track=track)
         fp.canonical_model = a.canonical
         wanted, out = out, fp.save(out, before=before)
@@ -169,7 +194,7 @@ async def _collect(a: argparse.Namespace) -> int:
     if record.recorded and not a.no_report:
         for r in reference.run_reports(db_path, [fp.id], warn=_warn).values():
             print("\nсходство с накопленными данными:\n" + reference.render_run(r))
-    return 0
+    return fp
 
 
 def _compare_cmd(cand_ref: str, ref_ref: str, a: argparse.Namespace) -> int:
@@ -685,7 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--root", default=None,
                         help="корень настроек с adapter.yaml/adapter.env и библиотекой fingerprints/ (по умолчанию cwd или ~/.ba; env BACKEND_FINGERPRINT_ROOT)")
 
-    def endpoint_args(sp: argparse.ArgumentParser, fraction: float) -> None:
+    def endpoint_args(sp: argparse.ArgumentParser, fraction: float, both: bool = False) -> None:
         sp.add_argument("--base-url", help="адрес OpenAI-совместимого API (если не задан — из конфига бэкендов)")
         sp.add_argument("--model", required=True, help="модель; допускается префикс бэкенда <name>.model")
         sp.add_argument("--backend", help="имя бэкенда из adapter.yaml (по умолчанию — по префиксу модели или первый)")
@@ -700,13 +725,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="сколько секунд один запрос может ждать снятия 429 (по умолчанию 300)")
         sp.add_argument("-q", "--quiet", action="store_true", help="без строки состояния в stderr")
         sp.add_argument("--extra-body", help="JSON-объект дополнительных параметров запроса")
-        sp.add_argument("--thinking", choices=["auto", "off", "minimal", "as-is"], default="auto",
+        sp.add_argument("--thinking", choices=["auto", "off", "minimal", "as-is", *(["both"] if both else [])], default="auto",
                         help="auto (по умолчанию) — отключить рассуждения, а если нельзя — сократить; "
                              "off — только отключить, иначе ошибка; minimal — сократить (reasoning_effort=low) "
-                             "и дать запас max_tokens; as-is — ничего не менять. Режим, заданный в --extra-body, сильнее")
+                             "и дать запас max_tokens; as-is — ничего не менять; both (только collect) — снять два прогона, с рассуждениями "
+                             "и без, для доверенной модели. Режим, заданный в --extra-body, сильнее")
 
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
-    endpoint_args(c, 1.0)
+    endpoint_args(c, 1.0, both=True)
     c.add_argument("--label", help="метка снимка; по умолчанию «провайдер-модель»")
     c.add_argument("--no-report", action="store_true", help="не сравнивать снимок с накопленными данными")
     c.add_argument("--canonical", type=_canonical_arg, metavar="NAME", required=True,

@@ -9,9 +9,11 @@ from contextlib import closing
 import numpy as np
 import pytest
 
-from backend_fingerprint import cli, likeness, numbers, reference, stats
+from backend_fingerprint import cli, conditions, likeness, numbers, reference, stats
+from backend_fingerprint.collector import bind_request_context
 from backend_fingerprint.compare import Thresholds
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, canonical_model, default_label
+from backend_fingerprint.probes import bound_hash, load_suite
 from backend_fingerprint.reference import Run, assess, build, corrected, pool, report
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path
 from test_storage import _cli_root, downgrade
@@ -279,8 +281,8 @@ def test_run_report_confirms_claim_and_ranks_others():
     assert r["level"] == "ok" and "похоже на заявленную модель" in r["conclusion"] and "не отделить" in r["conclusion"]
     assert r["claimed"]["trusted"] and r["ranking"][-1]["canonical"] == "n" and r["models"] == 2
     text = reference.render_run(r)
-    assert "[заявленная модель, доверенный]" in text and "других моделей в этом режиме" not in text
-    assert "других моделей в этом режиме в базе нет" in reference.render_run(about(data[:1], run(1, 3, "prov")))
+    assert "[заявленная модель, доверенный]" in text and "других моделей в тех же условиях" not in text
+    assert "других моделей в тех же условиях в базе нет" in reference.render_run(about(data[:1], run(1, 3, "prov")))
 
 
 def test_run_report_finds_model_behind_other_name():
@@ -306,7 +308,7 @@ def test_same_mode_of_another_provider_beats_trusted_in_other_mode():
     assert r["level"] == "ok" and r["claimed"]["provider"] == "cloud"
 
 
-OFF, MINIMAL = ({v: k for k, v in reference.MODE_CONTEXTS.items()}[m] for m in ("off", "minimal"))
+OFF, MINIMAL = (bind_request_context({}, {}, mode=m)[1] for m in ("off", "minimal"))
 
 
 def in_mode(r, context):
@@ -323,10 +325,10 @@ def test_other_reasoning_mode_is_named_not_counted_as_difference():
     cloud[1].fp.tokenizer_deltas["t0"] = 99
     r = about([*home, cloud[0]], cloud[1])
     text = reference.render_run(r)
-    assert r["level"] == "info" and "точного сравнения нет: режимы разные" in r["conclusion"] and not r["ranking"]
+    assert r["level"] == "info" and not r["ranking"]
     assert "токенизатор сходится в 5 из 6 проб (кроме t0); каждый запрос длиннее на 28 токенов" in text
-    assert "снимите эталон в том же режиме: collect … --thinking minimal" in text
-    assert "режимы разные" in reference.render(report([*home, *cloud], "m"))
+    assert "снимите доверенную модель в обоих режимах: collect … --thinking both" in text
+    assert "для точного сравнения" in reference.render(report([*home, *cloud], "m"))
     # Эталон в нужном режиме сразу делает пару сравнимой, а прежние прогоны не мешают.
     matched = in_mode(run(1, 9, "home", trusted=True), MINIMAL)
     r = about([*home, matched, cloud[0]], cloud[1])
@@ -335,6 +337,77 @@ def test_other_reasoning_mode_is_named_not_counted_as_difference():
     assert "первый в этом режиме" in reference.describe_outlier(warning)
     # Чужой extra_body — не режим: что именно отличается, неизвестно.
     assert reference.across_modes(home[0].fp, in_mode(run(1, 1, "x"), "другой").fp) is None
+
+
+def real(n, provider, requested, share, answers, *, tokens=0, canonical="m", trusted=False, extra=None):
+    """Прогон с пробами набора default: answers — словарь ответов, share — в какой доле ответов модель рассуждала."""
+    raw = {k: v for k, v in load_suite("default").probe_hashes().items() if k.split(":")[0] in ("tok", "smp")}
+    hashes, context = bind_request_context(raw, extra or {}, mode=requested)
+    smp = [k[4:] for k in raw if k.startswith("smp:")]
+    fp = Fingerprint(id=f"{provider}-{n}", label=provider, created_at=f"2027-01-01T00:00:{n:02d}Z", suite_name="default",
+                     suite_sha256="s", probe_hashes=hashes, context_sha256=context,
+                     endpoint=EndpointInfo(base_url=f"https://{provider}.test/v1", model=canonical),
+                     collection={"reasoning_share": share, "blank_policy": BLANK_POLICY},
+                     tokenizer_deltas={k[4:]: i + 3 + tokens for i, k in enumerate(k for k in raw if k.startswith("tok:"))},
+                     samples={p: [f"{answers} {p} вариант {(n + i) % 3}" for i in range(9)] for p in smp} if answers else {})
+    return Run(fp, provider, canonical, canonical, trusted=trusted)
+
+
+SHORT, LONG = "короткий прямой ответ модели про", "короткий, но обдуманный ответ модели про"
+
+
+def test_runs_are_matched_by_behaviour_not_by_requested_parameter():
+    """Провайдер проигнорировал «без рассуждений»: прогон сверяется с теми, где модель тоже рассуждала."""
+    home = real(1, "home", "minimal", 1.0, LONG, trusted=True)
+    r = about([home], real(2, "cloud", "off", 0.95, LONG))
+    assert r["level"] == "ok" and r["claimed"]["band"] == "repeat" and r["mixed"] is None
+    # Посторонний параметр запроса сравнению не мешает, если режим известен.
+    assert about([home], real(3, "cloud", "as-is", 1.0, LONG, extra={"top_k": 5}))["level"] == "ok"
+    r = about([home], real(4, "cloud", "minimal", 0.62, LONG))
+    assert r["mixed"] == 0.62 and "рассуждала в 62% ответов" in reference.render_run(r)
+
+
+def test_other_mode_still_confirms_family_and_catches_foreign_model():
+    home = real(1, "home", "off", 0.0, SHORT, trusted=True)
+    same = about([home], real(2, "cloud", "minimal", 1.0, LONG))
+    assert same["level"] == "likely" and same["claimed"]["rough"] and "семейство то же" in same["conclusion"]
+    assert "--thinking both" in reference.render_run(same)
+    assert "--thinking both" not in reference.render_run(about([home], real(5, "home", "minimal", 1.0, LONG, trusted=True)))
+    foreign = about([home], real(3, "cloud", "minimal", 1.0, LONG, tokens=7))
+    assert foreign["level"] == "warn" and "другое семейство" in foreign["conclusion"]
+    # Тексты разошлись, токенизатор общий: вывод осторожный.
+    r = about([home], real(4, "cloud", "minimal", 1.0, "ZXQ 12345 !!"))
+    assert r["claimed"]["band"] == "unsure" and r["level"] == "info"
+
+
+def test_run_without_answers_is_judged_by_tokenizer():
+    home = real(1, "home", "off", 0.0, SHORT, trusted=True)
+    for tokens, text in ((0, "сверен только токенизатор"), (7, "другое семейство")):
+        r = about([home], real(2, "cloud", "off", 0.95, None, tokens=tokens))
+        assert r["level"] == "warn" and "снимок ненадёжен" in r["conclusion"] and text in r["conclusion"]
+
+
+def test_custom_suite_keeps_strict_hashes():
+    fp = real(1, "home", "off", 0.0, SHORT).fp
+    fp.probe_hashes = {"smp:своя": bound_hash("своя проба", fp.context_sha256), "base:baseline": "b"}
+    assert conditions.by_observation(fp).probe_hashes == fp.probe_hashes
+
+
+def test_collect_both_modes(tmp_path, monkeypatch, capsys):
+    root, suite = _cli_root(tmp_path, monkeypatch)
+    assert collect(root, suite, "--probe-fraction", "1", "--thinking", "both") == 0
+    assert "прогон 2 не нужен: модель и без параметров отвечает сразу" in capsys.readouterr().out
+    done = []
+
+    async def one(a, thinking):
+        done.append(thinking)
+        return real(1, "home", "off", share, SHORT).fp.model_copy(update={"collection": {"reasoning_share": share, "thinking_via": "x"}})
+    monkeypatch.setattr(cli, "_collect_one", one)
+    for share, expected in ((0.0, ["auto", "minimal"]), (1.0, ["auto"])):
+        done.clear()
+        assert collect(root, suite, "--thinking", "both") == 0 and done == expected
+    assert collect(root, suite, "--thinking", "both", "--out", str(tmp_path / "x.json")) == 1
+    assert collect(root, suite, "--thinking", "both", "--extra-body", '{"enable_thinking": true}') == 1
 
 
 def test_one_tokenizer_probe_does_not_accuse_the_model():
