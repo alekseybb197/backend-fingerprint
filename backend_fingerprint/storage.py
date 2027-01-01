@@ -629,6 +629,8 @@ class RunRecord:
         from backend_fingerprint import reference  # reference сам зависит от сравнения снимков
         try:
             reference.refresh(self._store, self.canonical)
+            for text in reference.trust_warnings(self._store, self.canonical, [self._run_id]):
+                self._warn(text)
         except Exception as e:  # прогон уже записан, ошибка расчёта не должна его отменить
             self._warn(f"эталон модели не пересчитан: {type(e).__name__}: {e}")
 

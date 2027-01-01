@@ -224,10 +224,13 @@ class Reference:
     conflict: list[str] = field(default_factory=list)
     pairs: list[dict[str, Any]] = field(default_factory=list)
 
-    def without(self, source: tuple[str, str]) -> Pooled | None:
-        """Эталон без одного участника: иначе он сравнивался бы сам с собой."""
-        rest = _by_source(r for r in self.runs if r.source != source)
-        return pool(list(rest.values()), self.name, self.kind == "trusted") if rest else None
+    def facing(self, other: Fingerprint, without: tuple[str, str] | None = None) -> Pooled | None:
+        """Эталон для сравнения с other: прогоны, снятые в тех же условиях, если они есть.
+
+        without — участник, которого надо убрать: иначе он сравнивался бы сам с собой.
+        """
+        rest = _by_source(r for r in self.runs if r.source != without)
+        return pool(list(rest.values()), self.name, self.kind == "trusted", like=other) if rest else None
 
 
 def _by_source(runs: Iterable[Run]) -> dict[tuple[str, str], list[Fingerprint]]:
@@ -302,6 +305,47 @@ def build(runs: list[Run], th: Thresholds | None = None) -> Reference:
     return finish("none", [])
 
 
+def outliers(runs: list[Run], th: Thresholds | None = None) -> list[dict[str, Any]]:
+    """Доверенные прогоны одной модели, не похожие на прежние доверенные, и те, что проверить не удалось.
+
+    Прогоны проверяются по порядку, и непохожий в основу для следующих не входит: иначе одна ошибка бросила бы тень
+    на все остальные. Из эталона они не исключаются: отличие бывает случайным или означает новую сборку.
+    """
+    trusted = sorted((r for r in runs if r.trusted), key=lambda r: (r.fp.created_at, r.fp.id))
+    strict = corrected(th or Thresholds(), len(trusted) - 1)
+    accepted: list[Run] = []
+    out = []
+    for r in trusted:
+        item = {"run": r.fp.id, "provider": r.provider, "alias": r.alias, "variant": r.variant, "signals": [],
+                "compared_with": len(accepted), "builds": sorted({a.variant for a in accepted})}
+        if why := _unusable(r.fp):
+            out.append(item | {"status": "unusable", "reason": why})
+            continue
+        if accepted:
+            base = pool(list(_by_source(accepted).values()), r.canonical, True, like=r.fp)
+            e = evidence(pool([[r.fp]], r.canonical, like=base), base, strict)
+            if e["model"]:
+                out.append(item | {"status": "differs", "signals": e["model"]})
+                continue
+            if not e["same"]:  # первый прогон в новых условиях: следующие такие сравнятся уже с ним
+                out.append(item | {"status": "unchecked"})
+        accepted.append(r)
+    return out
+
+
+def describe_outlier(o: dict[str, Any]) -> str:
+    if o["status"] == "unusable":
+        return f"доверенный прогон {o['run']} в эталон не вошёл: {o['reason']}"
+    if o["status"] == "unchecked":
+        return (f"доверенный прогон {o['run']} не с чем сверить: с прежними доверенными прогонами ({o['compared_with']}) "
+                "мало общих проб или условия сбора другие")
+    text = (f"доверенный прогон {o['run']} не похож на прежние доверенные прогоны этой модели "
+            f"({o['compared_with']}): различаются {_names(o['signals'])}")
+    if o["variant"] not in o["builds"]:
+        text += f"; сборки разные: {o['variant'] or 'не указана'} и {', '.join(b or 'не указана' for b in o['builds'])}"
+    return text
+
+
 # --- параметры эталона для таблицы и отчёта --------------------------------
 
 def _spread(values: list[float], digits: int = 4) -> dict[str, float] | None:
@@ -370,11 +414,12 @@ def assess(ref: Reference, runs: list[Run], th: Thresholds | None = None) -> dic
     serving = _serving(runs[-MAX_RUNS:])
     out: dict[str, Any] = {"provider": source[0], "alias": source[1], "variant": runs[0].variant, "runs": len(runs),
                            "in_reference": source in ref.sources, "problems": serving}
-    base = ref.without(source) if source in ref.sources and any(r in ref.runs for r in runs) else ref.pooled
+    mine = pool([[r.fp for r in runs]], ref.name, like=ref.pooled)
+    base = ref.facing(mine, source if any(r in ref.runs for r in runs) else None)
     if base is None:
         split = any(p["relation"] == "differ" for p in ref.pairs)
         return out | {"verdict": "self" if ref.pooled else "split" if split else "unknown", "evidence": {"model": [], "serving": [], "same": []}, "details": []}
-    e = evidence(pool([[r.fp for r in runs]], ref.name, like=base), base, th or Thresholds())
+    e = evidence(mine, base, th or Thresholds())
     details = e.pop("details")
     confounded = e["serving"] or [p["code"] for p in serving if p["code"] in CONFOUNDERS]
     # Другой токенизатор системным сообщением не объясняется.
@@ -393,15 +438,16 @@ def resemblance(ref: Reference, runs: list[Run], th: Thresholds | None = None) -
     if ref.pooled is None:
         return None
     other = pool([[r.fp for r in runs]], runs[0].canonical, like=ref.pooled)
-    e = evidence(other, ref.pooled, th or Thresholds())
+    base = ref.facing(other)
+    e = evidence(other, base, th or Thresholds())
     if relation(e) == "unknown" and not e["model"]:
         return None
-    dist = fingerprint_distance(other, ref.pooled)
+    dist = fingerprint_distance(other, base)
     comps = dict(dist[1]) if dist else {}
-    ids = [i for i in _common(other, ref.pooled, "num") if i in other.numbers and i in ref.pooled.numbers]
+    ids = [i for i in _common(other, base, "num") if i in other.numbers and i in base.numbers]
     if len(ids) >= Thresholds().numbers_min_prompts:
         comps["numbers"] = numbers.compare({i: other.number_answer(i) for i in ids},
-                                           {i: ref.pooled.number_answer(i) for i in ids})["separation"]
+                                           {i: base.number_answer(i) for i in ids})["separation"]
     return {"provider": runs[0].provider, "alias": runs[0].alias, "canonical": runs[0].canonical,
             "indistinguishable": relation(e) == "agree", "same_signals": e["same"], "different_signals": e["model"],
             "distance": round(dist[0], 4) if dist else None, "components": {k: round(v, 4) for k, v in comps.items()}}
@@ -436,6 +482,17 @@ def refresh(store: ObservationStore, canonical: str | None, th: Thresholds | Non
                                 _pairs(ref, runs, th))
 
 
+def trust_warnings(store: ObservationStore, canonical: str | None, run_ids: Iterable[str] | None = None) -> list[str]:
+    """Предупреждения о непохожих доверенных прогонах: только о run_ids либо обо всех прогонах модели."""
+    runs = load(store, canonical) if canonical else []
+    wanted = None if run_ids is None else set(run_ids)
+    if wanted is not None and not any(r.trusted and r.fp.id in wanted for r in runs):
+        return []
+    return [f"{canonical}: {describe_outlier(o)}" + ("" if o["status"] == "unusable" else
+            f". Проверьте, та ли модель отвечала; снять доверие: library trust {o['run']} --off")
+            for o in outliers(runs) if wanted is None or o["run"] in wanted]
+
+
 def report(runs: list[Run], canonical: str, th: Thresholds | None = None) -> dict[str, Any]:
     """Выводы по модели: её провайдеры против эталона и похожие на неё модели под другими именами."""
     own = [r for r in runs if r.canonical == canonical]
@@ -460,7 +517,7 @@ def report(runs: list[Run], canonical: str, th: Thresholds | None = None) -> dic
         "kind": ref.kind, "text": KIND_TEXT[ref.kind], "trusted": ref.kind == "trusted",
         "sources": [{"provider": p, "alias": a, "variant": next(r.variant for r in ref.runs if r.source == (p, a))}
                     for p, a in ref.sources], "runs": [r.fp.id for r in ref.runs],
-        "excluded": ref.excluded, "conflict": ref.conflict, "parameters": parameters(ref),
+        "excluded": ref.excluded, "conflict": ref.conflict, "outliers": outliers(own, th), "parameters": parameters(ref),
         "pairs": [{k: p[k] for k in ("left", "right", "relation", "model", "serving", "same")} for p in ref.pairs]},
         "providers": pairs, "similar": similar, "not_comparable": len(others) - len(similar)}
 
@@ -483,6 +540,10 @@ def render(r: dict[str, Any], top: int = 5) -> str:
     builds = {s["variant"] for s in ref["sources"]}
     if ref["conflict"]:
         lines.append(f"  ❗ доверенные источники расходятся, в эталон не вошли: {', '.join(ref['conflict'])}")
+    lines += [f"  ❗ {describe_outlier(o)}" for o in ref["outliers"] if o["status"] == "differs"]
+    # Негодные прогоны перечислены ниже вместе с остальными.
+    if unchecked := [o["run"] for o in ref["outliers"] if o["status"] == "unchecked"]:
+        lines.append(f"  доверенные прогоны, которые не с чем было сверить ({len(unchecked)}): {', '.join(unchecked)}")
     if spread := ref["parameters"].get("spread"):
         lines.append("  разброс между прогонами: " + ", ".join(f"{SIGNALS.get(k, k)} {v['median']:.3f} (до {v['max']:.3f})"
                                                                for k, v in spread.items()))

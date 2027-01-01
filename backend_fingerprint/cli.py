@@ -437,15 +437,18 @@ def _models(a: argparse.Namespace) -> int:
         return _refreshed(store, changed)
 
 
-def _refreshed(store: ObservationStore, models: set[str]) -> int:
+def _refreshed(store: ObservationStore, models: set[str], run_ids: list[str] | None = None) -> int:
     done = sorted(m for m in models if reference.refresh(store, m))
     print(f"эталоны пересчитаны: {', '.join(done)}" if done else "эталоны не изменились")
+    for model in sorted(models):
+        for text in reference.trust_warnings(store, model, run_ids):
+            print(f"предупреждение: {text}", file=sys.stderr)
     return 0
 
 
 def _library_trust(a: argparse.Namespace) -> int:
     with _open_store(a, write=True) as store:
-        return _refreshed(store, store.set_trust(a.runs, not a.off, a.note))
+        return _refreshed(store, store.set_trust(a.runs, not a.off, a.note), a.runs)
 
 
 def _library_import(a: argparse.Namespace) -> int:

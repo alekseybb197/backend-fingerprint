@@ -164,6 +164,60 @@ def test_damaged_and_empty_runs_do_not_enter_reference():
     assert "мало ответов" in ref.excluded[few.fp.id]
 
 
+def test_outlier_does_not_shadow_the_others():
+    runs = [run(1, 1, "home", trusted=True), run(2, 2, "home", trusted=True), run(1, 3, "home", trusted=True),
+            run(1, 4, "home", trusted=True), run(3, 5, "cloud")]
+    found = reference.outliers(runs)
+    assert [(o["run"], o["signals"], o["compared_with"]) for o in found] == [(runs[1].fp.id, ["numbers"], 1)]
+    assert f"доверенный прогон {runs[1].fp.id} не похож" in reference.render(report(runs, "m"))
+    assert reference.outliers(runs[:1]) == reference.outliers(runs[4:]) == []
+
+
+def test_unchecked_trusted_run_is_not_silent():
+    """Другие условия сбора: молчание выглядело бы как успешная проверка."""
+    runs = [run(1, 1, "home", trusted=True), run(1, 2, "home", trusted=True), run(2, 3, "home", trusted=True),
+            run(2, 4, "home", trusted=True), run(1, 5, "home", trusted=True), run(1, 6, "home", trusted=True, prompts=3)]
+    for r in runs[2:4]:
+        r.fp.probe_hashes = {k: v + "!" for k, v in r.fp.probe_hashes.items()}
+    found = reference.outliers(runs)
+    assert [(o["run"], o["status"]) for o in found] == [(runs[2].fp.id, "unchecked"), (runs[5].fp.id, "unusable")]
+    assert f"не с чем было сверить (1): {runs[2].fp.id}" in reference.render(report(runs, "m"))
+    # Чужие условия самых новых прогонов не мешают сравнивать остальных провайдеров.
+    pairs = report([*runs[:2], *runs[2:4], run(1, 7, "good"), run(2, 8, "fake")], "m")["providers"]
+    assert {p["provider"]: p["verdict"] for p in pairs} == {"good": "match", "fake": "model"}
+
+
+def test_outlier_names_different_builds():
+    runs = [run(1, 1, "home", trusted=True), run(2, 2, "home", trusted=True)]
+    runs[0].variant = "iq3_xxs"
+    assert "сборки разные: не указана и iq3_xxs" in reference.describe_outlier(reference.outliers(runs)[0])
+
+
+def test_warning_is_limited_to_new_runs(tmp_path, capsys):
+    lib = ["--library", str(tmp_path)]
+    with ObservationStore(database_path(tmp_path)) as store:
+        for model, n in ((1, 1), (2, 2), (1, 3)):
+            put(store, tmp_path, snap(model, n), "home", trusted=True)
+        assert reference.trust_warnings(store, "m", ["1-3-x.test-m"]) == []
+        assert len(reference.trust_warnings(store, "m", ["2-2-x.test-m"])) == len(reference.trust_warnings(store, "m")) == 1
+    assert cli.main(["library", "trust", "1-3-x.test-m", "--note", "x", *lib]) == 0
+    assert "не похож" not in capsys.readouterr().err
+    assert cli.main(["models", "rebuild", *lib]) == 0
+    assert "library trust 2-2-x.test-m --off" in capsys.readouterr().err
+    assert cli.main(["library", "trust", "2-2-x.test-m", "--off", *lib]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_collect_warns_about_unlike_trusted_run(tmp_path, monkeypatch, capsys):
+    root, suite = _cli_root(tmp_path, monkeypatch)
+    assert collect(root, suite, "--trusted", "--probe-fraction", "1") == 0
+    assert "не похож" not in capsys.readouterr().err
+    for name, warned in (("alpha", False), ("beta", True)):
+        assert cli.main(["collect", "--root", str(root), "--model", f"local.{name}", "--canonical", "alpha", "--label", "x",
+                         "--suite", str(suite), "--probe-fraction", "1", "--trusted", "-q"]) == 0
+        assert ("не похож на прежние доверенные" in capsys.readouterr().err) is warned
+
+
 def test_resemblance_finds_same_model_under_other_name():
     ref = build([run(1, n, f"p{n}") for n in range(3)])
     assert resemblance(ref, [run(1, 7, "p0", canonical="другая")])["indistinguishable"]
