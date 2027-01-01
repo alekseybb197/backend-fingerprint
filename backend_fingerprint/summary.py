@@ -13,6 +13,8 @@ from backend_fingerprint.family import describe_family, family_name
 from backend_fingerprint.fingerprint import Fingerprint, model_key
 
 VERDICTS = {"alert": "подозрительно", "warn": "есть замечания", "info": "без замечаний"}
+HIDDEN_BASELINE = 150  # токенов в запросе из одного слова; у известных шаблонов не больше 94
+RARE_REASONING = 0.01  # единичное рассуждение на сотни ответов — случайность
 ICONS = {"alert": "❗", "warn": "⚠️", "info": "·"}
 # Поток похож на накопленный, если первый токен занял больше 70% времени, а остальные пришли необычно быстро.
 # Долгое ожидание при обычной скорости — это очередь, а не накопление.
@@ -86,6 +88,9 @@ def build(fp: Fingerprint) -> dict[str, Any]:
     if ranked and ranked[0]["status"] == "wrapped":
         add("warn", "hidden_prompt", f"к запросу добавляется около {ranked[0]['extra_tokens']} токенов сверх шаблона: "
                                      "похоже на скрытый системный промпт")
+    elif (fp.tokenizer_baseline or 0) > HIDDEN_BASELINE:
+        add("warn", "hidden_prompt", f"в каждом запросе около {fp.tokenizer_baseline} лишних токенов: "
+                                     "похоже на скрытый системный промпт")
     elif extra := template.default_system_tokens(fp):
         add("warn", "default_system", f"если системного сообщения нет, провайдер добавляет своё, около {extra} токенов: "
                                       "почти все пробы сняты с ним, и это может отличать их от эталона")
@@ -135,13 +140,13 @@ def build(fp: Fingerprint) -> dict[str, Any]:
         text = "рассуждений нет и без специального параметра"
         if len(names) == 1 and names[0] in THINKING_BY_DEFAULT:
             text += f", хотя шаблон {names[0]} по умолчанию их включает: похоже, их выключает провайдер"
-        if share:
+        if share and share >= RARE_REASONING:
             text = f"режим считался выключенным, но рассуждения встретились в {share:.0%} ответов"
             add("warn", "thinking_leaks", text)
         thinking = text
     elif mode == "off":
         thinking = f"рассуждения отключены через {via}"
-        if share:
+        if share and share >= RARE_REASONING:
             add("warn", "thinking_leaks", f"{thinking}, но встретились в {share:.0%} ответов")
     elif mode == "minimal":
         thinking = "рассуждения отключить не удалось, они сокращены"

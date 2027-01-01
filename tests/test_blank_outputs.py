@@ -183,12 +183,36 @@ def test_invalid_json_preserves_only_short_body_excerpt():
     assert "shape" not in info
 
 
+@pytest.mark.parametrize("usage", [True, False])
+def test_prompt_is_counted_when_short_limit_gives_no_choices(usage):
+    """Как gpt-5.1 у airu: max_tokens=1 даёт ответ без choices. Число токенов берётся из usage или со второй попытки."""
+    limits = []
+
+    def handler(req):
+        b = json.loads(req.content)
+        limits.append(b["max_tokens"])
+        count = {"prompt_tokens": 5 + len(b["messages"][-1]["content"])}
+        if b["max_tokens"] < 16:
+            return httpx.Response(200, json={"object": "response", "output": [], **({"usage": count} if usage else {})})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "x"}, "finish_reason": "length"}], "usage": count})
+
+    async def go():
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        suite = Suite.model_validate({"name": "t", "tokenizer": {"baseline": "a", "probes": [
+            {"id": f"p{n}", "text": "б" * n} for n in range(2, 12)]}})
+        async with ChatClient(FAKE_BASE, "t", http=http, own_http=True, max_retries=0) as client:
+            return await collect(client, suite, label="t", concurrency=1, rng=random.Random(0))
+    fp = asyncio.run(go())
+    assert fp.errors == [] and fp.tokenizer_baseline == 6 and fp.tokenizer_deltas["p7"] == 6
+    assert len(limits) == (11 if usage else 12)  # второй запрос нужен один раз
+
+
 def test_response_diagnostics_are_bound_to_probe_and_survive_save_load(tmp_path):
     payload = {
         "object": "response",
         "model": "gpt-test",
         "output": [{"type": "message", "content": [{"type": "output_text", "text": "PRIVATE-OUTPUT"}]}],
-        "usage": {"prompt_tokens": 17, "completion_tokens": 1, "total_tokens": 18},
+        "usage": {"completion_tokens": 1},
     }
     small = Suite.model_validate({
         "name": "shape",
@@ -216,7 +240,7 @@ def test_response_diagnostics_are_bound_to_probe_and_survive_save_load(tmp_path)
         assert row["request"]["max_tokens"] == 1 and row["request"]["temperature"] == 0
         assert not {"messages", "tools", "extra_body"} & row["request"].keys()
         assert row["response"]["object"] == "response"
-        assert row["response"]["usage"]["prompt_tokens"] == 17, probe
+        assert row["response"]["usage"] == {"completion_tokens": 1}, probe
     assert by_probe["tpl:tool"]["request"]["tools_count"] == 1
 
     path = fp.save(tmp_path / "shape.json")

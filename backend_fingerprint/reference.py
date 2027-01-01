@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterable
 
 import numpy as np
 
-from backend_fingerprint import conditions, integrity, likeness, numbers, stats, summary
+from backend_fingerprint import conditions, family, integrity, likeness, numbers, stats, summary, template
 from backend_fingerprint.compare import Thresholds, _common, compare, fingerprint_distance
 from backend_fingerprint.consensus import _cliques
 from backend_fingerprint.family import SERVER_DEPENDENT
@@ -546,7 +546,25 @@ def judge(mine: list[Run], runs: list[Run]) -> dict[str, Any]:
         if best is None or score > weight:
             best, weight = found, score
     level, text = _conclude(best)
+    newest = max((r.fp for r in mine), key=lambda f: (len(f.tokenizer_deltas), f.created_at))
+    best["name_check"] = check = _name_check(newest, canonical)
+    if check and not check["matches"]:
+        level, text = "warn", f"{check['text']}; {text}" if level == "warn" else f"противоречит заявленному: {check['text']}; {text}"
+    elif check and level == "info" and best["claimed"] is None:
+        level, text = "likely", f"семейство соответствует имени: {check['text']}; {text}"
     return best | {"level": level, "conclusion": text}
+
+
+def _name_check(fp: Fingerprint, canonical: str) -> dict[str, Any] | None:
+    """Сверка имени со встроенными таблицами токенизаторов и шаблонов: работает и с пустой базой."""
+    if mismatch := template.name_mismatch(fp):
+        return {"matches": False, "text": mismatch}
+    if (found := family.claim_check(fp, canonical)) is None:
+        return None
+    matches, text = found
+    if matches and (claimed := template.claimed_template(canonical)) and claimed in template.template_names(fp):
+        text += f", шаблон чата {claimed}"
+    return {"matches": matches, "text": text}
 
 
 def _conclude(r: dict[str, Any]) -> tuple[str, str]:
@@ -561,12 +579,18 @@ def _conclude(r: dict[str, Any]) -> tuple[str, str]:
         return f"{x['canonical']} ({x['provider']}), сходство {'≈' if x['rough'] else ''}{x['index']} из 100"
 
     if claimed is None:
+        kin = max((x for x in r["ranking"] + r["rough"] if x["kin"]), key=lambda x: (bool(x["signals"]), x["index"]), default=None)
         if near:
             return "info", f"заявленную модель сверить не с чем; больше всего похожа на {name(near)}"
+        if kin:
+            same = kin["tokenizer_total"] - kin["tokenizer_different"]
+            return "info", (f"этой модели у других провайдеров в базе нет; родственная — {name(kin)}, "
+                            f"токенизатор совпал в {same} из {kin['tokenizer_total']} проб")
         if hint and hint["band"] == "family":
             return "info", f"заявленную модель сверить не с чем; семейство, похоже, как у {name(hint)}"
         if top or hint:
-            return "info", f"заявленную модель сверить не с чем; близких моделей в базе нет, ближайшая — {name(top or hint)}"
+            closest = max(filter(None, (top, hint)), key=lambda x: x["index"])
+            return "info", f"в базе нет ни этой модели у других провайдеров, ни родственных; ближайшая из чужих — {name(closest)}"
         return "info", "сверить не с чем: в базе нет снимков с общими пробами"
     whose = "эталоном" if claimed["trusted"] else f"этой моделью у {claimed['provider']}"
     if claimed["rough"]:
@@ -604,7 +628,7 @@ def _conclude_roughly(claimed: dict[str, Any], near: dict[str, Any] | None, whos
         return "warn", f"{text}; похожа на {name(near)}" if near else text
     if near:
         return "info", f"похожа на {name(near)}; заявленную сверить можно только грубо, {score} ({why})"
-    if claimed["band"] == "unsure":
+    if claimed["band"] in ("unsure", "kin"):
         return "info", f"неясно, та ли модель: {score} ({why})"
     text = f"заявленному не противоречит: семейство то же, {score} ({why})"
     if hint and hint["band"] == "family" and claimed["signals"]:
@@ -761,16 +785,18 @@ def _item(x: dict[str, Any]) -> str:
         signals.append(f"токенизатор разошёлся в {x['tokenizer_different']} из {x['tokenizer_total']} проб")
     note = f" [{', '.join(notes)}]" if notes else ""
     return (f"{('≈' if x['rough'] else '') + str(x['index']):>4}  {x['provider']} / {x['alias']}{note} — "
-            f"{likeness.BAND_TEXT[x['band']]} ({', '.join(signals)})")
+            f"{likeness.BAND_TEXT['kin' if x['kin'] and x['band'] == 'other' else x['band']]} ({', '.join(signals)})")
 
 
 def _judgement(j: dict[str, Any], top: int, indent: str) -> list[str]:
     lines = []
-    shown = sorted(j["ranking"] + j["rough"], key=lambda x: (not x["signals"], -x["index"]))[:top]
+    everyone = sorted(j["ranking"] + j["rough"], key=lambda x: (not x["signals"], -x["index"]))
+    # Чужие модели ничего не объясняют: если есть родственные, показываются они, иначе одна ближайшая.
+    shown = [x for x in everyone if x["kin"] or x["band"] != "other"][:top] or everyone[:1]
     if j["claimed"] and j["claimed"] not in shown:  # заявленная модель видна всегда
         shown.append(j["claimed"])
     if shown:
-        lines.append(f"{indent}на что похожа:")
+        lines.append(f"{indent}на что похожа:" if any(x["kin"] or x["band"] != "other" for x in shown) else f"{indent}похожих нет, ближайшая:")
         lines += [f"{indent}  {_item(x)}" for x in shown]
         if j["ranking"] and not j["models"]:
             lines.append(f"{indent}  других моделей в тех же условиях в базе нет: сравнить, что ближе, можно только грубо")

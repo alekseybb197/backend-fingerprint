@@ -9,7 +9,7 @@ from contextlib import closing
 import numpy as np
 import pytest
 
-from backend_fingerprint import cli, conditions, likeness, numbers, reference, stats
+from backend_fingerprint import cli, conditions, family, likeness, numbers, reference, stats
 from backend_fingerprint.collector import bind_request_context
 from backend_fingerprint.compare import Thresholds
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, canonical_model, default_label
@@ -298,7 +298,7 @@ def test_run_report_without_claimed_model_names_nearest():
     r = about([run(2, 1, "x", canonical="n"), run(3, 2, "x", canonical="k")], run(2, 3, "prov"))
     assert r["level"] == "info" and "больше всего похожа на n (x)" in r["conclusion"]
     r = about([run(3, 2, "x", canonical="k")], run(2, 3, "prov"))
-    assert r["level"] == "info" and "близких моделей в базе нет, ближайшая — k (x)" in r["conclusion"]
+    assert r["level"] == "info" and "ни родственных; ближайшая из чужих — k (x)" in r["conclusion"]
 
 
 def test_same_mode_of_another_provider_beats_trusted_in_other_mode():
@@ -359,10 +359,15 @@ SHORT, LONG = "короткий прямой ответ модели про", "�
 def test_runs_are_matched_by_behaviour_not_by_requested_parameter():
     """Провайдер проигнорировал «без рассуждений»: прогон сверяется с теми, где модель тоже рассуждала."""
     home = real(1, "home", "minimal", 1.0, LONG, trusted=True)
-    r = about([home], real(2, "cloud", "off", 0.95, LONG))
+    r = about([home], real(2, "cloud", "minimal", 0.95, LONG))
     assert r["level"] == "ok" and r["claimed"]["band"] == "repeat" and r["mixed"] is None
-    # Посторонний параметр запроса сравнению не мешает, если режим известен.
-    assert about([home], real(3, "cloud", "as-is", 1.0, LONG, extra={"top_k": 5}))["level"] == "ok"
+    # Посторонний параметр запроса сравнению не мешает.
+    plain = real(6, "home", "off", 0.0, SHORT, trusted=True)
+    assert about([plain], real(3, "cloud", "as-is", 0.0, SHORT, extra={"top_k": 5}))["level"] == "ok"
+    # Рассуждение без запаса токенов обрывает ответы: gpt-oss так расходился сам с собой на 0,29. Это не противоречие.
+    for requested in ("off", "as-is"):
+        r = about([home], real(7, "cloud", requested, 0.95, "обрывок"))
+        assert r["level"] in ("likely", "info") and r["claimed"]["rough"] and "ответы обрываются" in r["conclusion"]
     r = about([home], real(4, "cloud", "minimal", 0.62, LONG))
     assert r["mixed"] == 0.62 and "рассуждала в 62% ответов" in reference.render_run(r)
 
@@ -377,7 +382,7 @@ def test_other_mode_still_confirms_family_and_catches_foreign_model():
     assert foreign["level"] == "warn" and "другое семейство" in foreign["conclusion"]
     # Тексты разошлись, токенизатор общий: вывод осторожный.
     r = about([home], real(4, "cloud", "minimal", 1.0, "ZXQ 12345 !!"))
-    assert r["claimed"]["band"] == "unsure" and r["level"] == "info"
+    assert r["claimed"]["band"] == "kin" and r["level"] == "info"
 
 
 def test_run_without_answers_is_judged_by_tokenizer():
@@ -385,6 +390,34 @@ def test_run_without_answers_is_judged_by_tokenizer():
     for tokens, text in ((0, "сверен только токенизатор"), (7, "другое семейство")):
         r = about([home], real(2, "cloud", "off", 0.95, None, tokens=tokens))
         assert r["level"] == "warn" and "снимок ненадёжен" in r["conclusion"] and text in r["conclusion"]
+
+
+def known(r, name):
+    """Прогону достаётся токенизатор из встроенной таблицы."""
+    r.fp.tokenizer_deltas = dict(zip(family.PROBES, family.TABLE[name]))
+    return r
+
+
+def test_name_is_checked_without_any_reference():
+    """Второй прогон gpt-oss-120b: в базе сверить не с чем, но токенизатор известен."""
+    o200k = "GPT-4o и gpt-oss (o200k)"
+    r = about([], known(real(1, "kl", "off", 0.0, SHORT, canonical="gpt-oss-120b"), o200k))
+    assert r["level"] == "likely" and "семейство соответствует имени: токенизатор GPT-4o" in r["conclusion"]
+    r = about([], known(real(1, "x", "off", 0.0, SHORT, canonical="gpt-oss-120b"), "Qwen3.5+"))
+    assert r["level"] == "warn" and "это токенизатор Qwen3.5+" in r["conclusion"]
+    for name in ("gpt-pro-5.1", "gpt-oss-distill", "m"):  # имя ничего не обещает
+        assert about([], known(real(1, "x", "off", 0.0, SHORT, canonical=name), "Qwen3.5+"))["name_check"] is None
+
+
+def test_kin_is_named_before_nearer_foreign_model():
+    """GigaChat 4 и 3 Pro: токенизатор общий, но отчёт называл ближайшей Qwen."""
+    kin = real(1, "airu", "off", 0.0, SHORT, canonical="g-3")
+    foreign = real(2, "home", "minimal", 1.0, LONG, canonical="q", tokens=7)
+    r = about([kin, foreign], real(3, "airu", "minimal", 1.0, LONG, canonical="g-4"))
+    text = reference.render_run(r)
+    assert r["level"] == "info" and "родственная — g-3 (airu)" in r["conclusion"] and "токенизатор совпал в" in r["conclusion"]
+    assert "другая модель (" not in text
+    assert "похожих нет, ближайшая:" in reference.render_run(about([foreign], real(3, "airu", "minimal", 1.0, LONG, canonical="g-4")))
 
 
 def test_custom_suite_keeps_strict_hashes():
@@ -401,7 +434,7 @@ def test_collect_both_modes(tmp_path, monkeypatch, capsys):
 
     async def one(a, thinking):
         done.append(thinking)
-        return real(1, "home", "off", share, SHORT).fp.model_copy(update={"collection": {"reasoning_share": share, "thinking_via": "x"}})
+        return real(1, "home", "off", share, SHORT).fp.model_copy(update={"collection": {"reasoning_share": share, "thinking_via": "x"}, "summary": {"thinking": {"mode": "minimal" if share else "off"}}})
     monkeypatch.setattr(cli, "_collect_one", one)
     for share, expected in ((0.0, ["auto", "minimal"]), (1.0, ["auto"])):
         done.clear()

@@ -45,6 +45,7 @@ MIN_RECHECK_SHARE = 0.9
 # Скорость под нагрузкой и соблюдение max_tokens видны только на ответах заметной длины.
 MIN_TIMED_TOKENS = 16
 
+LARGER_LIMIT = 16  # меньше некоторые API не принимают
 WATCH_ANSWERS = 12  # столько ответов достаточно, чтобы заметить, что отключённые рассуждения вернулись
 SHORT_TASKS = 4  # коротких проб в проверке рассуждений перед сбором
 
@@ -288,6 +289,23 @@ async def collect(
             over_limit["checked"] += 1
             over_limit["exceeded"] += done > limit
 
+    smallest = 1  # max_tokens проб, которым нужен только счётчик токенов запроса
+
+    async def count_prompt(messages: list[dict[str, str]], params: dict[str, Any]) -> ChatResult:
+        """Число токенов запроса. Часть провайдеров при max_tokens=1 отвечает без choices: тогда лимит поднимается."""
+        nonlocal smallest
+        try:
+            return await call(messages, **params | {"max_tokens": smallest})
+        except APIError as e:
+            used = ((e.response_info or {}).get("usage") or {}).get("prompt_tokens")
+            if e.status == 200 and isinstance(used, int) and used > 0:
+                return ChatResult({"choices": [], "usage": {"prompt_tokens": used}}, 0.0)
+            if smallest >= LARGER_LIMIT or e.status != 200:
+                raise
+            result = await call(messages, **params | {"max_tokens": LARGER_LIMIT})
+            smallest = LARGER_LIMIT  # помогло: следующие пробы сразу с ним
+            return result
+
     async def call(messages: list[dict[str, str]], **params: Any) -> ChatResult:
         async with sem:
             result = await client.chat(messages, **params)
@@ -426,7 +444,8 @@ async def collect(
         kind, pid, messages, params = job
         try:
             # 250 чисел — это больше тысячи токенов, а весь ответ приходит одним куском.
-            res = await call(messages, **params, **({"min_timeout_s": NUMBERS_TIMEOUT_S} if kind == "num" else {}))
+            res = await count_prompt(messages, params) if kind in ("base", "tok", "tpl") else \
+                await call(messages, **params, **({"min_timeout_s": NUMBERS_TIMEOUT_S} if kind == "num" else {}))
         except APIError as e:
             if kind == "cap" and e.status in UNSUPPORTED_STATUSES:
                 fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append("не поддерживается")
@@ -586,7 +605,7 @@ async def collect(
     if totals:
         fp.collection["reasoning_share"] = round(reasoning_seen / sum(totals.values()), 4)
 
-    if thinking == "off" and reasoning_seen:
+    if thinking == "off" and reasoning_seen >= summary.RARE_REASONING * sum(totals.values()) and reasoning_seen:
         err(f"рассуждения отключены, но встретились в {reasoning_seen} из {sum(totals.values())} ответов")
 
     for key, reasons in sorted(blanks.items()):

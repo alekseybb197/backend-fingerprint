@@ -69,6 +69,8 @@ def test_buffering_is_not_confused_with_queue():
 def test_model_identity_findings():
     assert codes(snapshot(model="qwen3.6-35b"))["template_mismatch"] == "alert"
     assert codes(snapshot("Llama 3.1–3.3", "", extra=81))["hidden_prompt"] == "warn"
+    assert codes(blank(tokenizer_baseline=1216))["hidden_prompt"] == "warn" and codes(blank(tokenizer_baseline=94)) == {}
+    assert "thinking_leaks" not in codes(blank(collection={"thinking": "off", "thinking_via": "x", "reasoning_share": 0.003}))
     assert codes(blank(observed_models={"model-a": 1, "model-b": 1}))["mixed_models"] == "alert"
     assert codes(blank(observed_models={"other": 1}))["renamed_model"] == "warn"
     assert codes(blank(observed_models={"model-a-20261229": 1})) == {}

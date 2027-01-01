@@ -12,8 +12,8 @@ from backend_fingerprint.family import _default_hashes
 from backend_fingerprint.fingerprint import Fingerprint
 from backend_fingerprint.probes import bound_hash
 
-DIRECT, THINKS, UNKNOWN = "direct", "thinks", "unknown"
-STATE_TEXT = {DIRECT: "отвечает сразу", THINKS: "сначала рассуждает"}
+DIRECT, THINKS, CUT, UNKNOWN = "direct", "thinks", "cut", "unknown"
+STATE_TEXT = {DIRECT: "отвечает сразу", THINKS: "сначала рассуждает", CUT: "рассуждает без запаса токенов, и ответы обрываются"}
 # Старые снимки без доли рассуждений: остаётся верить запрошенному режиму.
 _REQUESTED = {bind_request_context({}, {}, mode=m)[1]: s for m, s in (("off", DIRECT), ("minimal", THINKS))}
 MIXED = (0.1, 0.9)  # доля рассуждений, при которой в прогоне смешаны оба поведения
@@ -23,7 +23,11 @@ ANSWERS = ("smp", "beh", "num", "lp")  # зависят от того, расс�
 def state(fp: Fingerprint) -> str:
     share = fp.collection.get("reasoning_share")
     if share is not None:
-        return THINKS if share >= 0.5 else DIRECT
+        if share < 0.5:
+            return DIRECT
+        # Без запаса max_tokens рассуждение съедает ответ: у gpt-oss от 174 знаков оставалось 20. Это другие тексты.
+        mode = (fp.summary.get("thinking") or {}).get("mode")
+        return THINKS if mode == "minimal" or _REQUESTED.get(fp.context_sha256) == THINKS else CUT
     return _REQUESTED.get(fp.context_sha256, UNKNOWN)
 
 

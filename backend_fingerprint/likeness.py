@@ -30,6 +30,7 @@ BAND_TEXT = {
     "other": "другая модель",
     "family": "похоже, то же семейство моделей",
     "unsure": "неясно",
+    "kin": "родственная модель: токенизатор тот же, ответы другие",
 }
 LEGEND = "шкала: 90–100 — как повторный прогон; 60–90 — та же модель в другой сборке или то же поколение; " \
          "30–60 — соседнее поколение; меньше 30 — другая модель; ≈ — грубо, условия разные"
@@ -38,6 +39,7 @@ MIN_TEXT_PROBES, MIN_TEXTS, MIN_LOGPROBS, MIN_NUMBERS = 4, 4, 8, 8
 # Одна модель отвечает сразу, другой прогон сначала рассуждает: тексты расходятся и у одной модели, шкала грубее (ADR-0021).
 ROUGH_SCALE = ((0.0, 100), (0.018, 90), (0.075, 75), (0.15, 70), (0.25, 60), (0.32, 45), (0.40, 25), (0.55, 0))
 ROUGH_BANDS = ((55, "family"), (30, "unsure"), (-1, "other"))
+ROUGH_FAMILY = 40  # при общем токенизаторе хватает и меньшего сходства: gpt-oss в двух режимах даёт 51
 ONLY_TOKENIZER = {"family": 50, "other": 10}  # ответов нет, но число токенов известно
 SAME_TOKENIZER = 0.15
 
@@ -69,6 +71,11 @@ def _numbers(a: Fingerprint, b: Fingerprint) -> float | None:
     return max(0.0, numbers.compare({i: a.number_answer(i) for i in ids}, {i: b.number_answer(i) for i in ids})["separation"])
 
 
+def _kin(lost: int, total: int) -> bool:
+    """Токенизатор тот же: модели одного семейства или одного разработчика. Конкретную модель это не называет."""
+    return total >= 8 and lost <= SAME_TOKENIZER * total
+
+
 def _tokenizer(a: Fingerprint, b: Fingerprint) -> tuple[int, int]:
     """Сколько проб токенизатора разошлось и сколько их всего."""
     ids = [i for i in _common(a, b, "tok") if i in a.tokenizer_deltas and i in b.tokenizer_deltas and i not in SERVER_DEPENDENT]
@@ -87,7 +94,7 @@ def likeness(a: Fingerprint, b: Fingerprint) -> dict[str, Any] | None:
     if total_tok >= 8 and lost >= OTHER_TOKENIZER * total_tok:
         index = min(index, 25.0)
     return {"index": round(index), "band": band(index), "signals": {k: round(v, 4) for k, v in signals.items()},
-            "tokenizer_different": lost, "tokenizer_total": total_tok, "rough": False}
+            "tokenizer_different": lost, "tokenizer_total": total_tok, "rough": False, "kin": _kin(lost, total_tok)}
 
 
 def rough(a: Fingerprint, b: Fingerprint) -> dict[str, Any] | None:
@@ -98,17 +105,17 @@ def rough(a: Fingerprint, b: Fingerprint) -> dict[str, Any] | None:
     distance = _texts(a, b, sorted(a.samples.keys() & b.samples.keys())) if a.suite_name == b.suite_name else None
     lost, total = _tokenizer(a, b)
     other = total >= 8 and lost >= OTHER_TOKENIZER * total
-    same = total >= 8 and lost <= SAME_TOKENIZER * total
+    same = _kin(lost, total)
     if distance is not None:
         index = float(np.interp(distance, *zip(*ROUGH_SCALE)))
         index = min(index, 20.0) if other else index
         name = next(name for low, name in ROUGH_BANDS if index >= low)
-        if name == "other" and same:  # тексты разошлись, но токенизатор тот же: обвинять рано, это бывает у дообученной модели
-            name = "unsure"
+        if same:
+            name = "family" if index >= ROUGH_FAMILY else "kin"
     elif other or same:
         name = "other" if other else "family"
         index = ONLY_TOKENIZER[name]
     else:
         return None
     return {"index": round(index), "band": name, "signals": {} if distance is None else {"samples": round(distance, 4)},
-            "tokenizer_different": lost, "tokenizer_total": total, "rough": True}
+            "tokenizer_different": lost, "tokenizer_total": total, "rough": True, "kin": same}
