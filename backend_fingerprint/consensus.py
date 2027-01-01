@@ -93,7 +93,7 @@ def analyze(fps: list[Fingerprint], th: Thresholds | None = None) -> dict[str, A
     th = th or Thresholds()
     rejected: dict[int, str] = {}
     for n, fp in enumerate(fps):
-        if len(fp.numbers) < th.numbers_min_prompts:
+        if len(fp.numbers) < th.numbers_same_prompts:
             rejected[n] = "нет числовой пробы" if not fp.numbers else f"числовых ответов {len(fp.numbers)}"
         elif fp.samples and integrity.inspect(fp.samples)["damaged"]:
             rejected[n] = "ответы испорчены"
@@ -102,7 +102,7 @@ def analyze(fps: list[Fingerprint], th: Thresholds | None = None) -> dict[str, A
     pairs, linked, comparable = [], set(), Counter()
     for i, j in combinations(usable, 2):
         ids = [k for k in common_probes(fps[i], fps[j], "num") if k in fps[i].numbers and k in fps[j].numbers]
-        if len(ids) < th.numbers_min_prompts:
+        if len(ids) < th.numbers_same_prompts:
             continue
         res = numbers.compare({k: fps[i].numbers[k] for k in ids}, {k: fps[j].numbers[k] for k in ids})
         comparable.update((i, j))

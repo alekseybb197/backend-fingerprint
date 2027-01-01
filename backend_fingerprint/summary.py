@@ -19,6 +19,7 @@ ICONS = {"alert": "❗", "warn": "⚠️", "info": "·"}
 BUFFERED_SHARE, BUFFERED_TPS = 0.3, 100
 SLOW_TTFT_MS = 10_000
 MIN_STREAM_TOKENS = 50
+MIN_NUMBERS = 8  # как Thresholds.numbers_min_prompts
 # Единичные превышения max_tokens возможны из-за разного подсчёта служебных токенов.
 IGNORED_LIMIT_SHARE = 0.05
 # Шаблоны, у которых рассуждения включены, если параметр не передан.
@@ -112,6 +113,14 @@ def build(fp: Fingerprint) -> dict[str, Any]:
                                        f"с учётом ожидания — {speed['effective_tps']}")
     if speed.get("ttft_ms", 0) >= SLOW_TTFT_MS:
         add("warn", "slow_first_token", f"первый токен приходит через {speed['ttft_ms'] / 1000:.0f} с: похоже на очередь запросов")
+    lost, asked = len(c.get("numbers_rejected") or {}), fp.planned_probes.get("num", 0)
+    if asked >= MIN_NUMBERS and asked - lost < MIN_NUMBERS:
+        add("warn", "numbers_lost", f"числовая проба не удалась: годных ответов {asked - lost} из {asked}, "
+                                    f"для сравнения нужно не меньше {MIN_NUMBERS}")
+    if skipped := c.get("numbers_skipped"):
+        add("warn", "numbers_skipped", "числовая проба не снята: на длинном задании модель рассуждает, отключить это не удалось"
+            + ("; числа нашлись в поле рассуждения, сервер, вероятно, путает его с ответом"
+               if skipped.get("answer_in_reasoning") else ""))
     if fp.errors:
         add("warn", "errors", f"ошибок при сборе: {len(fp.errors)}")
     if hits := c.get("rate_limited"):
@@ -126,6 +135,9 @@ def build(fp: Fingerprint) -> dict[str, Any]:
         text = "рассуждений нет и без специального параметра"
         if len(names) == 1 and names[0] in THINKING_BY_DEFAULT:
             text += f", хотя шаблон {names[0]} по умолчанию их включает: похоже, их выключает провайдер"
+        if share:
+            text = f"режим считался выключенным, но рассуждения встретились в {share:.0%} ответов"
+            add("warn", "thinking_leaks", text)
         thinking = text
     elif mode == "off":
         thinking = f"рассуждения отключены через {via}"

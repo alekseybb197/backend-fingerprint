@@ -15,6 +15,7 @@ from backend_fingerprint.collector import NUMBERS_TIMEOUT_S, collect
 from backend_fingerprint.compare import compare
 from backend_fingerprint.fingerprint import Fingerprint
 from backend_fingerprint.probes import NumberProbe, Suite, load_suite
+from backend_fingerprint.thinking import DIALECTS
 from conftest import SMALL_SUITE, collect_sync, fake_http
 from fake_provider import fake_transport
 
@@ -73,6 +74,13 @@ def test_rule_made_lists_are_rejected(values, reason):
     assert numbers.parse(json.dumps(values), 200) == (None, reason)
 
 
+def test_lost_separators_are_named():
+    glued = [292683, 143529, 208477, 1161]
+    values, reason = numbers.parse(json.dumps(ROW + glued * 5), 140)
+    assert values is None and reason == "числа вне диапазона: 20 из 140"
+    assert numbers.parse(json.dumps(ROW + glued), 120) == (ROW, None)  # единичные сбои не мешают
+
+
 def refusing(times: int):
     """Провайдер, который первые times раз вместо чисел считает подряд."""
     real, seen = fake_transport(3), {}
@@ -90,7 +98,7 @@ def refusing(times: int):
     return httpx.AsyncClient(transport=httpx.MockTransport(handler)), seen
 
 
-@pytest.mark.parametrize("times, kept", [(1, 12), (2, 0)])
+@pytest.mark.parametrize("times, kept", [(3, 12), (4, 0)])
 def test_bad_answer_is_asked_once_more_and_explained(times, kept):
     http, seen = refusing(times)
 
@@ -98,11 +106,11 @@ def test_bad_answer_is_asked_once_more_and_explained(times, kept):
         async with ChatClient("http://x/v1", "alpha", http=http, own_http=True) as c:
             return await collect(c, SUITE, label="t")
     fp = asyncio.run(go())
-    assert len(fp.numbers) == kept and set(seen.values()) == {2}
+    assert len(fp.numbers) == kept and set(seen.values()) == {4}
     lost = fp.collection.get("numbers_rejected", {})
     assert len(lost) == 12 - kept
     for x in lost.values():
-        assert x["reason"] == "счёт по порядку" and x["attempts"] == 2 and x["text"].startswith("[1, 2, 3")
+        assert x["reason"] == "счёт по порядку" and x["attempts"] == 4 and x["text"].startswith("[1, 2, 3")
     assert any("счёт по порядку ×12" in n for n in fp.notices) is (kept == 0)
 
 
@@ -133,7 +141,7 @@ def test_compare_is_symmetric_and_handles_edge_cases():
 
 def test_default_suite_probes_state_their_count():
     probes = load_suite("default").numbers.probes
-    assert len(probes) == 12 and all("355" in p.prompt and "JSON" in p.prompt for p in probes)
+    assert len(probes) == 18 and all("355" in p.prompt and "JSON" in p.prompt for p in probes)
     assert all("Do not" in p.prompt or "do not" in p.prompt or "Не считай" in p.prompt for p in probes)
     with pytest.raises(ValidationError):
         NumberProbe(id="x", count=300, prompt="Назови 200 чисел")
@@ -262,7 +270,80 @@ def test_cli_collects_only_chosen_sections(tmp_path, monkeypatch, capsys):
     base = ["collect", "--base-url", "http://x/v1", "--model", "alpha", "--label", "x", "--library", str(tmp_path), "-q"]
     assert cli.main([*base, "--only", "numbers"]) == 0
     fp = Fingerprint.load(next(tmp_path.glob("*.json")))
-    assert len(fp.numbers) == 12 and not fp.samples and not fp.logprobs and not fp.agent
+    assert len(fp.numbers) == 18 and not fp.samples and not fp.logprobs and not fp.agent
     capsys.readouterr()
     assert cli.main([*base, "--only", "числа"]) == 1
     assert "есть tokenizer" in capsys.readouterr().err
+
+
+# --- рассуждение вместо чисел ---------------------------------------------
+
+LONG_ROW = [int(x) for x in np.random.default_rng(1).integers(1, 356, 300)]
+
+
+def moody(obeys: bool, reasoning: str = "думаю", finish: str = "length"):
+    """Как pvapi: на вопрос и на короткий список отвечает сразу, а на просьбе о 300 числах рассуждает."""
+    real, seen = fake_transport(3), {"long": 0}
+
+    def handler(req):
+        body = json.loads(req.content)
+        if "300 numbers" not in body["messages"][-1]["content"]:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "391"}, "finish_reason": "stop"}], "usage": {}})
+        seen["long"] += 1
+        if obeys and body.get("enable_thinking") is False:
+            return real.handler(httpx.Request("POST", "http://x", json={**body, "model": "alpha"}))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "", "reasoning": reasoning},
+                                                      "finish_reason": finish}], "usage": {}})
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), seen
+
+
+def gather(http, thinking):
+    async def go():
+        async with ChatClient("http://x/v1", "alpha", http=http, own_http=True) as c:
+            return await collect(c, Suite.model_validate({"name": "n", "numbers": SUITE.numbers.model_dump()}),
+                                 label="t", thinking=thinking)
+    return asyncio.run(go())
+
+
+def test_thinking_only_on_long_task_is_noticed_and_disabled():
+    fp = gather(moody(obeys=True)[0], "auto")
+    assert fp.collection["thinking_via"] == "enable_thinking" and len(fp.numbers) == 12
+
+
+@pytest.mark.parametrize("mode", ["auto", "off"])
+@pytest.mark.parametrize("reasoning, finish, misplaced", [("думаю", "length", False), (json.dumps(LONG_ROW), "stop", True)])
+def test_numbers_skipped_when_long_task_always_thinks(mode, reasoning, finish, misplaced):
+    """Остальные пробы короткие, поэтому режим off для них сохраняется, а числа не тратят токены впустую."""
+    http, seen = moody(False, reasoning, finish)
+    fp = gather(http, mode)
+    assert fp.collection["thinking"] == "off" and fp.collection["thinking_via"] == "не требуется"
+    assert fp.numbers == {} and seen["long"] == 1 + len(DIALECTS)  # только проверка, ни одной пробы
+    note = fp.collection["numbers_skipped"]
+    assert note["answer_in_reasoning"] is misplaced and note["finish_reason"] == finish and note["reasoning"]
+    text = next(f["text"] for f in fp.summary["findings"] if f["code"] == "numbers_skipped")
+    assert ("путает его с ответом" in text) is misplaced
+
+
+def test_reasoning_instead_of_numbers_is_reported(monkeypatch):
+    """Предварительная проверка ничего не заметила, но рассуждения появились в самих пробах."""
+    async def missed(_client, _task):
+        return "не требуется", None
+    monkeypatch.setattr("backend_fingerprint.collector.disable_thinking", missed)
+    http, seen = moody(obeys=False)
+    fp = gather(http, "auto")
+    assert seen["long"] == 24 and fp.numbers == {}  # две попытки, а не четыре
+    lost = fp.collection["numbers_rejected"].values()
+    assert {(x["reason"], x["reasoning"]) for x in lost} == {("рассуждение вместо ответа", "думаю")}
+    assert fp.collection["reasoning_share"] == 1.0 and any("рассуждения отключены, но" in e for e in fp.errors)
+    codes = {f["code"] for f in fp.summary["findings"]}
+    assert {"thinking_leaks", "numbers_lost"} <= codes and "встретились в 100%" in fp.summary["thinking"]["text"]
+
+
+def test_few_common_answers_can_show_difference_but_not_sameness(snapshots):
+    few = pick(snapshots, "abx")
+    for fp in few:
+        fp.numbers = {k: v for k, v in fp.numbers.items() if k not in ("n0", "n1", "n2")}
+    same = check(compare(few[0], few[1]), "numbers")
+    assert same.status == "skip" and same.metrics["prompts"] == 9 and "этого мало" in same.detail
+    assert check(compare(few[0], few[2]), "numbers").status == "warn"
+    assert consensus.analyze(few)["status"] == "too_few"

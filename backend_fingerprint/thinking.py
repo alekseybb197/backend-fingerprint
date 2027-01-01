@@ -58,6 +58,11 @@ def choice_thinks(choice: dict[str, Any]) -> bool:
     return bool(reasoning_text(choice.get("message") or {})) or "<think>" in text or "</think>" in text
 
 
+def hidden_reasoning(choice: dict[str, Any]) -> bool:
+    """Рассуждение видно или, судя по пустому ответу, оборванному по длине, заняло весь max_tokens."""
+    return choice_thinks(choice) or (choice.get("finish_reason") == "length" and not choice_text(choice).strip())
+
+
 def _preflight_thinks(result: ChatResult) -> bool:
     if not result.choices:
         raise ThinkingError("проверка рассуждений: endpoint вернул пустой список choices")
@@ -76,27 +81,42 @@ def _merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def disable_thinking(client: ChatClient) -> str:
-    """Подбирает способ и записывает его в client.extra_body. Возвращает имя способа."""
+async def disable_thinking(client: ChatClient, task: dict[str, Any] | None = None) -> tuple[str, dict[str, Any] | None]:
+    """Подбирает способ и записывает его в client.extra_body.
+
+    task — параметры настоящей длинной пробы. Одного простого вопроса мало: на нём модель может
+    ответить сразу, а на длинном задании рассуждать до конца max_tokens. Возвращает имя способа и
+    ответ на task, если рассуждения на нём отключить не удалось.
+    """
     original = client.extra_body
-    messages = [{"role": "user", "content": PREFLIGHT_PROMPT}]
-    params = {"max_tokens": PREFLIGHT_MAX_TOKENS, "temperature": 0}
-    if not _preflight_thinks(await client.chat(messages, **params)):
-        return "не требуется"
-    tried = []
-    for name, patch in DIALECTS.items():
+    question = {"messages": [{"role": "user", "content": PREFLIGHT_PROMPT}],
+                "max_tokens": PREFLIGHT_MAX_TOKENS, "temperature": 0}
+    tried: list[str] = []
+    partial: tuple[str, dict[str, Any], dict[str, Any]] | None = None  # помогло только на простом вопросе
+    for name, patch in {"не требуется": {}, **DIALECTS}.items():
         client.extra_body = _merge(original, patch)
         try:
-            result = await client.chat(messages, **params)
+            if _preflight_thinks(await client.chat(**question)):
+                if patch:
+                    tried.append(f"{name}: без эффекта")
+                continue
+            if task is None:
+                return name, None
+            result = await client.chat(**task)
         except APIError as e:
-            if e.status not in REJECTED:
+            if not patch or e.status not in REJECTED:
                 client.extra_body = original
                 raise
             tried.append(f"{name}: HTTP {e.status}")
             continue
-        if not _preflight_thinks(result):
-            return name
-        tried.append(f"{name}: без эффекта")
+        choice = result.choices[0] if result.choices else {}
+        details = result.usage.get("completion_tokens_details") or {}
+        if not (hidden_reasoning(choice) or details.get("reasoning_tokens")):
+            return name, None
+        partial = partial or (name, client.extra_body, choice)
+    if partial:
+        name, client.extra_body, choice = partial
+        return name, choice
     client.extra_body = original
     raise ThinkingError(
         "модель рассуждает, отключить не удалось (" + "; ".join(tried) + "). Задайте параметр провайдера "

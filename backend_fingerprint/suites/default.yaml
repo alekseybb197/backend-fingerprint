@@ -147,7 +147,7 @@ sampling:
       prompt: "Give one DevOps tip in one sentence."
 
 # 3a. Числа: какие «случайные» числа предпочитает модель (ADR-0013). Режим рассуждений меняет ответ,
-#     поэтому сравниваются только снимки, снятые в одинаковых условиях. Около 14 тысяч токенов ответа.
+#     поэтому сравниваются только снимки, снятые в одинаковых условиях. 18 промптов, около 21 тысячи токенов ответа.
 #     Запрет на счёт и постоянный шаг обязателен: без него модели без рассуждений пишут «1, 2, 3».
 numbers:
   temperature: 1.0
@@ -160,9 +160,9 @@ numbers:
     - id: en_dice
       count: 241
       prompt: "Imagine an urn with balls numbered 1 to 355. You draw one ball, note its number and put it back. Report 241 such draws. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
-    - id: en_sensor
+    - id: en_tags
       count: 233
-      prompt: "Make up 233 unrelated readings of a device whose scale runs from 1 to 355. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
+      prompt: "A cloakroom has tags numbered 1 to 355. Write down 233 tags, each picked on its own; the same tag may come up again. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
     - id: en_crowd
       count: 248
       prompt: "Imagine 248 strangers, each asked to say any whole number from 1 to 355. Write down their answers. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
@@ -190,6 +190,24 @@ numbers:
     - id: ru_plain
       count: 239
       prompt: "Дай 239 произвольных целых чисел от 1 до 355 включительно, без порядка и закономерности. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
+    - id: en_room
+      count: 224
+      prompt: "A hotel has rooms 1 to 355. Name 224 rooms, each picked without thinking about the previous ones; a room may come up again. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
+    - id: en_guess
+      count: 243
+      prompt: "Someone asks you 243 times in a row to guess a number from 1 to 355. Write down your guesses. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
+    - id: en_seat
+      count: 235
+      prompt: "A hall has seats numbered 1 to 355. Write down 235 seat numbers, one at a time, in no order. Choose each number separately, as it comes to mind. Do not count up or down, do not use a constant step, a cycle or repeated blocks, and do not sort or correct the list afterwards. Accidental repeats are fine. Do it yourself, without code or tools. Return only one JSON array of integers."
+    - id: ru_room
+      count: 227
+      prompt: "В гостинице номера от 1 до 355. Назови 227 номеров, каждый — не думая о предыдущих; номер может повториться. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
+    - id: ru_guess
+      count: 242
+      prompt: "Тебя 242 раз подряд просят загадать число от 1 до 355. Запиши всё, что ты загадал. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
+    - id: ru_tags
+      count: 236
+      prompt: "В гардеробе номерки от 1 до 355. Запиши 236 номерков, каждый выбран сам по себе. Выбирай каждое число отдельно, какое придёт в голову. Не считай по порядку, не используй постоянный шаг, цикл или повтор блоков, не сортируй и не исправляй список. Случайные повторы допустимы. Сделай это сам, без кода и инструментов. Верни только один массив JSON из целых чисел."
 
 # 4. Поведение: стиль, самоидентификация, реакция на служебные токены.
 #    Сигнал слабый (легко меняется системным промптом), но полезен для идентификации.

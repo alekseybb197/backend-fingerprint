@@ -42,6 +42,7 @@ class Thresholds(BaseModel):
     min_probe_coverage: float = Field(0.8, gt=0.0, le=1.0)
     numbers_alpha: float = Field(0.01, gt=0.0, lt=1.0)
     numbers_min_prompts: int = Field(8, ge=8)  # при меньшем числе промптов p < 0.01 недостижимо
+    numbers_same_prompts: int = Field(12, ge=8)  # при меньшем числе отсутствие различий ни о чём не говорит
     behavior_min_similarity: float = 0.3
     latency_tps_ratio_warn: float = 1.8
 
@@ -256,6 +257,10 @@ def check_numbers(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult
         return CheckResult(name="numbers", status="warn", metrics=metrics,
                            detail=f"модели предпочитают разные числа (p={res['p_value']:.4g}, "
                                   f"разделение {res['separation']:.3f})")
+    if len(ids) < th.numbers_same_prompts:
+        return CheckResult(name="numbers", status="skip", metrics=metrics,
+                           detail=f"различий не видно (p={res['p_value']:.3g}), но общих ответов {len(ids)} < "
+                                  f"{th.numbers_same_prompts}: этого мало, чтобы считать модели похожими")
     return CheckResult(name="numbers", status="pass", metrics=metrics,
                        detail=f"предпочтения чисел не различаются (p={res['p_value']:.3g}); это не доказательство равенства")
 
