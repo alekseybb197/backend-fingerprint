@@ -68,6 +68,21 @@ def features(values: list[int]) -> np.ndarray:
     return np.sqrt((counts + 0.5) / (len(values) + 0.5 * size))
 
 
+Answer = list[int] | list[tuple[float, list[int]]]
+
+
+def profile(answer: Answer) -> np.ndarray:
+    """Признаки одного ответа или взвешенное среднее по нескольким прогонам.
+
+    Усредняются признаки, а не сложенные частоты: сглаживание зависит от длины ряда, и ряд из трёх
+    прогонов отличался бы от одиночного даже у одной модели.
+    """
+    if answer and isinstance(answer[0], tuple):
+        total = sum(w for w, _ in answer)
+        return sum(w * features(row) for w, row in answer) / total
+    return features(answer)
+
+
 @lru_cache(maxsize=8)
 def _signs(k: int) -> np.ndarray:
     """Обмены кандидата и эталона внутри промптов. Первый знак закреплён: общая смена знака ничего не меняет."""
@@ -79,7 +94,7 @@ def _signs(k: int) -> np.ndarray:
     return np.hstack([np.ones((len(rest), 1)), rest])
 
 
-def compare(a: dict[str, list[int]], b: dict[str, list[int]]) -> dict[str, Any] | None:
+def compare(a: dict[str, Answer], b: dict[str, Answer]) -> dict[str, Any] | None:
     """Парный перестановочный тест на общих промптах.
 
     separation — доля различий, общая для всех промптов: около 0, если разница случайна,
@@ -89,7 +104,7 @@ def compare(a: dict[str, list[int]], b: dict[str, list[int]]) -> dict[str, Any] 
     k = len(ids)
     if k < 2:
         return None
-    diff = np.array([features(a[i]) - features(b[i]) for i in ids])
+    diff = np.array([profile(a[i]) - profile(b[i]) for i in ids])
     gram = diff @ diff.T
     own = float(np.trace(gram))
     if own <= 1e-12:  # ответы совпали дословно

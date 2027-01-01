@@ -26,6 +26,7 @@ models:
   - label: qwen3-32b@bf16-nothink
     endpoint: local-vllm
     model: Qwen/Qwen3-32B
+    # canonical: qwen3-32b   # каноническое имя, если по model его не узнать (например, model: default)
     trusted: true
 
   # Модели провайдера. reference — за какую модель её выдают; без него ищется ближайший эталон.

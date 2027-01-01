@@ -225,6 +225,32 @@ backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 остальных метрик. Нужно не меньше трёх снимков с числовой пробой, снятых в одном режиме. Согласие не доказывает
 подлинности (ADR-0013).
 
+### 3f. Выводы по модели
+
+```bash
+./venv/bin/python -m backend_fingerprint library import tmp/old-json          # снимки, снятые до появления журнала
+./venv/bin/python -m backend_fingerprint library trust RUN_ID --note "веса с Hugging Face, IQ3"
+./venv/bin/python -m backend_fingerprint report qwen3.8-flash-next
+./venv/bin/python -m backend_fingerprint models list
+```
+
+Прогоны одной модели у разных провайдеров собираются под каноническим именем, по ним считается эталон. `report`
+показывает, чем провайдер отличается от него, моделью или обслуживанием, и какие другие имена от модели не отличить.
+Если по имени у провайдера модель не узнать, задайте её при сборе: `collect --model default --canonical qwen3.8-27b-iq3_xxs`.
+Каждый новый снимок `collect` и `scan` сразу сравнивают со всем накопленным; для старого прогона есть `report --run ID`.
+Без доверенных прогонов эталоном служит согласие не менее чем трёх провайдеров (ADR-0015).
+
+### 3g. Обновление программы
+
+```bash
+./venv/bin/python -m backend_fingerprint db status              # версия базы, история, копии
+./venv/bin/python -m backend_fingerprint db migrate --dry-run   # проверка на копии в памяти
+./venv/bin/python -m backend_fingerprint db migrate             # копия и обновление
+```
+
+Если новой версии нужна другая схема, база обновится и сама при первой записи: с предупреждением, копией рядом и
+сверкой данных (ADR-0016). Вернуть прежнюю базу: `db restore <файл .bak>`.
+
 ### 4. Стабильность и дополнительная диагностика
 
 ```bash

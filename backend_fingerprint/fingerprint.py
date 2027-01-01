@@ -35,6 +35,7 @@ class Fingerprint(BaseModel):
     schema_version: int = SCHEMA_VERSION
     id: str
     label: str  # например "qwen2.5-coder-32b-instruct@bf16"
+    canonical_model: str = ""  # заданное при сборе или связью; пусто — выводится из имени у провайдера
     trusted: bool = False  # True — эталон, снятый с доверенного источника
     created_at: str
     endpoint: EndpointInfo
@@ -68,6 +69,10 @@ class Fingerprint(BaseModel):
     # Служебные заметки сбора (например, «провайдер не поддерживает logprobs»).
     # В отличие от errors, не означают потерю запланированных данных.
     notices: list[str] = Field(default_factory=list)
+
+    def number_answer(self, probe: str) -> Any:
+        """Ответ на числовую пробу; у сводного отпечатка (reference.py) — ответы всех прогонов с весами."""
+        return self.numbers[probe]
 
     def drop_blank_texts(self) -> int:
         """Убирает пустые ответы из старых снимков: finish_reason там не сохранён,
@@ -134,6 +139,37 @@ def new_fingerprint_id(label: str) -> str:
 def model_key(name: str) -> str:
     """Имя модели без префикса поставщика: шлюзы отдают то «qwen/qwen3.8-flash», то «qwen3.8-flash»."""
     return name.rsplit("/", 1)[-1].casefold()
+
+
+# Суффиксы сборки: формат и точность весов, режим маршрутизации шлюза. Версия, размер и «instruct» сюда не входят.
+_QUANT = (r"i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp|int|nf|w)\d+(?:a\d+)?|\d+[-_]?bit|gguf|ggml|awq|gptq|mlx|exl[23]|bnb|"
+          r"nvfp4|mxfp[48]|ud|imatrix|i1|dynamic|safetensors")
+_BUILD_SUFFIX = re.compile(rf"[-_.@:]({_QUANT})$")
+_ROUTE_SUFFIX = re.compile(r":(free|nitro|floor|extended|beta|latest|exacto)$")
+
+
+def canonical_model(name: str) -> tuple[str, str]:
+    """Каноническое имя модели и сборка: «qwen/Qwen3.8-Flash-IQ3_XXS.gguf» → («qwen3.8-flash», «iq3_xxs-gguf»).
+
+    Убираются поставщик, формат, квантизация и режим шлюза. Разные версии, даты и размеры остаются разными
+    моделями; если одна модель названа по-разному, имена связывает команда models link.
+    """
+    key = model_key(name.strip())
+    while m := _ROUTE_SUFFIX.search(key):
+        key = key[:m.start()]
+    build: list[str] = []
+    while (m := _BUILD_SUFFIX.search(key)) and m.start():
+        build.insert(0, m[1])
+        key = key[:m.start()]
+    return key, "-".join(build)
+
+
+def check_canonical(name: str) -> str:
+    """Имя, заданное человеком: сборка остаётся в записи, а пустое или непечатное отвергается до сбора."""
+    name = name.strip()
+    if not name or not name.isprintable() or len(name) > 120 or not canonical_model(name)[0]:
+        raise ValueError("каноническое имя: 1–120 печатных символов, например qwen3.8-27b")
+    return name
 
 
 class Library:

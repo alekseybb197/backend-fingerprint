@@ -9,12 +9,14 @@ import os
 import random
 import re
 import secrets
+import sqlite3
 import sys
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 
-from backend_fingerprint import __version__, consensus, history, stats, summary, template
+from backend_fingerprint import __version__, consensus, history, migrations, reference, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -22,7 +24,7 @@ from backend_fingerprint.client import APIError, ChatClient, sanitize_url
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
 from backend_fingerprint.family import describe_family, family_name, rank_families
-from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
+from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, check_canonical, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.progress import Display
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path, read_snapshots, record_run
@@ -118,13 +120,20 @@ def _endpoint_args(a: argparse.Namespace):
     return suite, base_url, model, api_key, extra, provider
 
 
+def _canonical_arg(raw: str) -> str:
+    try:
+        return check_canonical(raw)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 async def _collect(a: argparse.Namespace) -> int:
     suite, base_url, model, api_key, extra, provider = _endpoint_args(a)
     db_path = database_path(_library_dir(a))
     run_id = new_fingerprint_id(a.label)
     with record_run(db_path, run_id, warn=lambda text: print(f"предупреждение: {text}", file=sys.stderr),
                     provider=provider, base_url=base_url, model=model, requested_model=a.model, label=a.label,
-                    trusted=a.trusted, suite_sha256=suite.sha256()) as record:
+                    trusted=a.trusted, suite_sha256=suite.sha256(), canonical=a.canonical) as record:
         async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
                               rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
             async with Display(enabled=not a.quiet) as display:
@@ -132,6 +141,7 @@ async def _collect(a: argparse.Namespace) -> int:
                     fp = await collect(client, suite, label=a.label, trusted=a.trusted,
                                        concurrency=a.concurrency, thinking=a.thinking,
                                        recheck=not a.no_recheck, run_id=run_id, track=track)
+        fp.canonical_model = a.canonical or record.given_name
         out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
         if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
             out = out / f"{fp.id}.json"
@@ -140,6 +150,7 @@ async def _collect(a: argparse.Namespace) -> int:
     print(f"отпечаток: {out}")
     if record.recorded:
         print(f"журнал SQLite: {db_path}")
+        print(f"каноническая модель: {record.canonical}")
     print(f"  logprobs={fp.capabilities.get('logprobs')} tok={len(fp.tokenizer_deltas)} "
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
@@ -151,6 +162,9 @@ async def _collect(a: argparse.Namespace) -> int:
         print(f"  · {n}", file=sys.stderr)
     for e in fp.errors[:5]:
         print(f"  ! {e}", file=sys.stderr)
+    if record.recorded and not a.no_report:
+        for r in reference.run_reports(db_path, [fp.id], warn=_warn).values():
+            print("\nсходство с накопленными данными:\n" + reference.render_run(r))
     return 0
 
 
@@ -214,7 +228,7 @@ def _library_pack(a: argparse.Namespace) -> int:
     path = database_path(a.library)
     if not path.is_file():
         raise CLIError(f"журнала нет: {path}")
-    with ObservationStore(path) as store:
+    with ObservationStore(path, warn=_warn) as store:
         n = store.pack()
     print(f"{path}: добавлено снимков {n['added']}, уже было {n['present']}")
     if n["missing"] or n["changed"]:
@@ -380,10 +394,7 @@ def _template(a: argparse.Namespace) -> int:
 
 
 def _history(a: argparse.Namespace) -> int:
-    path = database_path(_library_dir(a))
-    if not path.is_file():
-        raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
-    with ObservationStore(path) as store:
+    with _open_store(a) as store:
         pairs = history.build(store.runs(model=a.model, provider=a.provider), drift=a.drift, limit=a.limit,
                               stored=store.snapshot)
     if a.json:
@@ -395,6 +406,161 @@ def _history(a: argparse.Namespace) -> int:
     else:
         print(history.render_overview(pairs))
     return 0
+
+
+def _open_store(a: argparse.Namespace, *, write: bool = False) -> ObservationStore:
+    """Журнал библиотеки. Если --library указывает на файл базы, при чтении он не меняется."""
+    path = database_path(a.library)
+    if not path.is_file():
+        raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
+    if write:
+        return ObservationStore(path, warn=_warn)
+    version = migrations.stored_version(path)
+    if outdated := version < migrations.SCHEMA_VERSION:
+        _warn(f"схема базы {version}, нужна {migrations.SCHEMA_VERSION}: читаю обновлённую копию в памяти, файл не изменён. "
+              "Обновить базу: db migrate")
+    return ObservationStore(path, copy=outdated or Path(a.library).is_file())
+
+
+def _warn(text: str) -> None:
+    print(f"предупреждение: {text}", file=sys.stderr)
+
+
+def _db(a: argparse.Namespace) -> int:
+    path = database_path(a.library)
+    if a.dcmd == "restore":
+        r = migrations.restore(path, Path(a.copy))
+        print(f"{path}: возвращена копия со схемой {r['version']}, прогонов {r['runs']}")
+        if r["saved"]:
+            print(f"прежняя база сохранена: {r['saved']}")
+        if r["lost"]:
+            _warn(f"в копии нет прогонов, которые были в базе ({len(r['lost'])}): {', '.join(r['lost'][:5])}"
+                  + (" …" if len(r["lost"]) > 5 else ""))
+        if r["version"] < migrations.SCHEMA_VERSION:
+            print("эта версия программы снова обновит базу при первой записи")
+        return 0
+    if not path.is_file():
+        raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
+    if a.dcmd == "status":
+        return _db_status(path, a.json)
+    version = migrations.stored_version(path)
+    if version == migrations.SCHEMA_VERSION:
+        print(f"{path}: схема {version}, обновление не требуется")
+        return 0
+    with ObservationStore(path, copy=a.dry_run, warn=_warn) as store:
+        runs = len(store.runs())
+        print(f"{path}: " + (f"проверка на копии прошла, схема {version} → {migrations.SCHEMA_VERSION}, прогонов {runs}; "
+                            "файл не изменён" if a.dry_run else
+                            f"схема {version} → {migrations.SCHEMA_VERSION}, прогонов {runs}"))
+        if not a.dry_run and any(m["reference"] is None and any(x["runs"] for x in m["aliases"]) for m in store.models()):
+            print("эталоны части моделей ещё не рассчитаны: models rebuild")
+    return 0
+
+
+def _db_status(path: Path, as_json: bool) -> int:
+    info: dict[str, Any] = {"path": str(path), "required": migrations.SCHEMA_VERSION, "version": None, "pending": [],
+                            "history": [], "problems": [],
+                            "backups": [{"file": p.name, "bytes": p.stat().st_size} for p in migrations.backups(path)]}
+    try:
+        db = migrations.open_read_only(path)
+        try:
+            state = migrations.inspect_version(db, path)
+            info |= {"version": state.version, "history": state.history,
+                     "pending": [{"version": m.version, "name": m.name} for m in state.pending],
+                     "problems": [] if state.empty else migrations.problems(db, state.version)}
+        finally:
+            db.close()
+    except (StorageError, sqlite3.Error) as e:
+        info["problems"] = [str(e)]
+    if as_json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 1 if info["problems"] else 0
+    print(f"база: {path}")
+    if info["version"] is not None:
+        print(f"схема: {info['version']}, программе нужна {info['required']}"
+              + ("" if info["pending"] else " — обновление не требуется"))
+    for h in info["history"]:
+        when = f"{h['applied_at']}, программа {h['app_version']}" if h["applied_at"] else "до появления истории"
+        print(f"  {h['version']}. {h['name']}: {when}" + (f", копия {h['backup']}" if h["backup"] else ""))
+    for m in info["pending"]:
+        print(f"  {m['version']}. {m['name']}: ожидает")
+    if info["pending"]:
+        print("обновится при первой записи или командой db migrate; проверить заранее: db migrate --dry-run")
+    for text in info["problems"]:
+        print(f"❗ {text}")
+    if info["version"] is not None and not info["problems"]:
+        print("целостность: в порядке")
+    for b in info["backups"]:
+        print(f"копия: {b['file']}, {b['bytes'] / 1024:.0f} КБ")
+    return 1 if info["problems"] else 0
+
+
+def _report(a: argparse.Namespace) -> int:
+    if bool(a.model) == bool(a.run):
+        raise CLIError("укажите модель или --run ID")
+    if a.run:
+        with _open_store(a) as store:
+            runs = reference.load(store)
+        if not any(r.fp.id == a.run for r in runs):
+            raise CLIError(f"готового прогона {a.run} со снимком в журнале нет; список — команда history")
+        result = reference.run_report(runs, a.run, _thresholds(a.thresholds))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if a.json else reference.render_run(result, a.top))
+        return 0
+    with _open_store(a) as store:
+        name = store.resolve_model(a.model)
+        if name is None:
+            raise CLIError(f"модели {a.model!r} в журнале нет; список — команда models list")
+        runs = reference.load(store)
+    if not any(r.canonical == name for r in runs):
+        raise CLIError(f"готовых снимков модели {name} в журнале нет")
+    result = reference.report(runs, name, _thresholds(a.thresholds))
+    print(json.dumps(result, ensure_ascii=False, indent=2) if a.json else reference.render(result, a.top))
+    return 0
+
+
+def _models(a: argparse.Namespace) -> int:
+    with _open_store(a, write=a.mcmd != "list") as store:
+        if a.mcmd == "list":
+            rows = store.models()
+            print(json.dumps(rows, ensure_ascii=False, indent=2) if a.json else reference.render_models(rows))
+            return 0
+        if a.mcmd == "link":
+            changed = store.link_model(a.alias, canonical_model(a.canonical)[0], a.provider)
+        else:
+            changed = {m["model"] for m in store.models()}
+        return _refreshed(store, changed)
+
+
+def _refreshed(store: ObservationStore, models: set[str], run_ids: list[str] | None = None) -> int:
+    done = sorted(m for m in models if reference.refresh(store, m))
+    print(f"эталоны пересчитаны: {', '.join(done)}" if done else "эталоны не изменились")
+    for model in sorted(models):
+        for text in reference.trust_warnings(store, model, run_ids):
+            print(f"предупреждение: {text}", file=sys.stderr)
+    return 0
+
+
+def _library_trust(a: argparse.Namespace) -> int:
+    with _open_store(a, write=True) as store:
+        return _refreshed(store, store.set_trust(a.runs, not a.off, a.note), a.runs)
+
+
+def _library_import(a: argparse.Namespace) -> int:
+    files = [f for p in map(Path, a.files) for f in (sorted(p.glob("*.json")) if p.is_dir() else [p])]
+    models, failed, known = [], 0, 0
+    with ObservationStore(database_path(a.library), warn=_warn) as store:
+        for f in files:
+            try:
+                name = store.import_file(f, a.provider, a.canonical)
+            except (OSError, ValueError) as e:
+                print(f"не добавлен {f}: {' '.join(str(e).split())[:200]}", file=sys.stderr)
+                failed += 1
+                continue
+            models += [name] if name else []
+            known += name is None
+        print(f"добавлено снимков {len(models)}, уже были в журнале {known}")
+        _refreshed(store, set(models))
+    return 1 if failed else 0
 
 
 def _consensus(a: argparse.Namespace) -> int:
@@ -531,6 +697,9 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
     endpoint_args(c, 1.0)
     c.add_argument("--label", required=True, help="метка модели")
+    c.add_argument("--no-report", action="store_true", help="не сравнивать снимок с накопленными данными")
+    c.add_argument("--canonical", type=_canonical_arg, metavar="NAME",
+                   help="каноническое имя модели, если по имени у провайдера его не узнать; запоминается для этой пары")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
     c.add_argument("--no-agent", action="store_true", help="не проверять работу с инструментами")
     c.add_argument("--no-numbers", action="store_true", help="не снимать числовую пробу")
@@ -593,6 +762,38 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--json", action="store_true")
     lib_arg(h)
 
+    rp = sub.add_parser("report", help="выводы по модели: провайдеры против эталона и похожие на неё модели")
+    rp.add_argument("model", nargs="?", help="каноническое имя или имя у провайдера")
+    rp.add_argument("--run", metavar="ID", help="отчёт об одном прогоне против всех остальных")
+    rp.add_argument("--top", type=int, default=5, help="сколько ближайших чужих моделей показать")
+    rp.add_argument("--thresholds", help="YAML с порогами")
+    rp.add_argument("--json", action="store_true")
+    lib_arg(rp)
+
+    md = sub.add_parser("models", help="канонические модели и их эталоны")
+    msub = md.add_subparsers(dest="mcmd", required=True)
+    mli = msub.add_parser("list", help="модели, имена у провайдеров и состояние эталонов")
+    mli.add_argument("--json", action="store_true")
+    lib_arg(mli)
+    mln = msub.add_parser("link", help="связать имя у провайдера с канонической моделью")
+    mln.add_argument("alias", help="имя у провайдера, как в models list")
+    mln.add_argument("canonical", type=_canonical_arg, help="каноническое имя модели")
+    mln.add_argument("--provider", help="только у этого провайдера; без ключа — у всех, включая будущих")
+    lib_arg(mln)
+    lib_arg(msub.add_parser("rebuild", help="пересчитать эталоны всех моделей"))
+
+    dbp = sub.add_parser("db", help="версия базы, обновление схемы и возврат из копии")
+    dsub = dbp.add_subparsers(dest="dcmd", required=True)
+    dst = dsub.add_parser("status", help="версия, история обновлений, целостность и копии")
+    dst.add_argument("--json", action="store_true")
+    lib_arg(dst)
+    dmi = dsub.add_parser("migrate", help="обновить схему; перед этим делается копия")
+    dmi.add_argument("--dry-run", action="store_true", help="выполнить на копии в памяти, файл не менять")
+    lib_arg(dmi)
+    dre = dsub.add_parser("restore", help="вернуть базу из копии; нынешняя тоже сохраняется")
+    dre.add_argument("copy", help="файл копии (.bak)")
+    lib_arg(dre)
+
     i = sub.add_parser("identify", help="найти ближайшие отпечатки в библиотеке (= library match)")
     i.add_argument("candidate")
     i.add_argument("--top", type=int, default=5)
@@ -622,6 +823,16 @@ def build_parser() -> argparse.ArgumentParser:
     lib_arg(ll)
     lp = lsub.add_parser("pack", help="добавить в SQLite-журнал снимки, записанные старыми версиями")
     lib_arg(lp)
+    lt = lsub.add_parser("trust", help="пометить прогоны журнала доверенными и пересчитать эталон")
+    lt.add_argument("runs", nargs="+", help="id прогонов")
+    lt.add_argument("--off", action="store_true", help="снять пометку")
+    lt.add_argument("--note", help="откуда доверие, например «веса с Hugging Face, IQ3»")
+    lib_arg(lt)
+    li = lsub.add_parser("import", help="добавить в журнал снимки JSON, снятые без него")
+    li.add_argument("files", nargs="+", help="файлы или каталоги")
+    li.add_argument("--canonical", type=_canonical_arg, metavar="NAME", help="каноническое имя модели для всех этих снимков")
+    li.add_argument("--provider", help="имя провайдера; по умолчанию определяется по адресу")
+    lib_arg(li)
     lu = lsub.add_parser("unpack", help="выгрузить снимки из SQLite-журнала в файлы JSON")
     lu.add_argument("directory", help="каталог для файлов; существующие не перезаписываются")
     lib_arg(lu)
@@ -680,6 +891,12 @@ def main(argv: list[str] | None = None) -> int:
             return _family(a)
         if a.cmd == "consensus":
             return _consensus(a)
+        if a.cmd == "db":
+            return _db(a)
+        if a.cmd == "report":
+            return _report(a)
+        if a.cmd == "models":
+            return _models(a)
         if a.cmd == "history":
             return _history(a)
         if a.cmd == "template":
@@ -695,6 +912,10 @@ def main(argv: list[str] | None = None) -> int:
                 return _library_list(a)
             if a.lcmd == "pack":
                 return _library_pack(a)
+            if a.lcmd == "trust":
+                return _library_trust(a)
+            if a.lcmd == "import":
+                return _library_import(a)
             if a.lcmd == "unpack":
                 return _library_unpack(a)
             if a.lcmd == "match":
