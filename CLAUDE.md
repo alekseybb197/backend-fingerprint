@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0017`.
+Проект backend-fingerprint: отпечатки LLM и обнаружение подмены модели у провайдера. Методика — `docs/adr/0001…0018`.
 
 ## Структура
 
@@ -11,6 +11,7 @@
 - `backend_fingerprint/stats.py` — JS для top-k logprobs, char-ngram признаки, MMD-тест
 - `backend_fingerprint/compare.py` — проверки, вердикт, `fingerprint_distance`, identify, вывод
 - `backend_fingerprint/storage.py`, `history.py` — SQLite-журнал прогонов и команда `history`
+- `backend_fingerprint/measurements.py` — какие данные снимка попадают в базу
 - `backend_fingerprint/migrations.py` — шаги схемы базы, обновление, копии, команды `db`
 - `backend_fingerprint/progress.py` — строка состояния при сборе
 - `backend_fingerprint/numbers.py` — числовая проба: разбор ответа и парный тест
@@ -38,7 +39,7 @@
 - Новая рабочая зависимость — также в `requirements-runtime.txt` (пин версии), сборочная — в `requirements-build.txt`.
 - Встроенные ресурсы искать через `probes.package_dir()` (учитывает `sys._MEIPASS` в бинарнике).
 - Изменения методики — сначала ADR в `docs/adr/`, потом код.
-- Схему базы менять только новым шагом в конце `MIGRATIONS`; выпущенные шаги не править.
+- Схему базы менять только новым шагом в конце `MIGRATIONS`; выпущенные шаги не править. Схему описывает `docs/db.md`, обновлять вместе.
 - id проб в suite не менять: от них зависит сопоставимость с существующими эталонами.
 
 ## Команды

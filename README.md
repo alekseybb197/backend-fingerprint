@@ -79,7 +79,7 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 ```bash
 ./venv/bin/python -m backend_fingerprint collect \
   --base-url http://localhost:8000/v1 --model Qwen/Qwen2.5-Coder-32B-Instruct \
-  --label qwen2.5-coder-32b@bf16 --trusted
+  --canonical qwen2.5-coder-32b-instruct-bf16 --label qwen2.5-coder-32b@bf16 --trusted
 ```
 
 Для закрытых моделей эталон — только официальный API вендора (`--api-key-env ANTHROPIC_KEY` и т.п.).
@@ -94,7 +94,7 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 ```bash
 export PROVIDER_KEY=...
 ./venv/bin/python -m backend_fingerprint collect --base-url https://api.provider.example/v1 \
-  --model qwen-coder-32b --api-key-env PROVIDER_KEY --label provider-x --out tmp/provider-x.json
+  --model qwen-coder-32b --api-key-env PROVIDER_KEY --canonical qwen2.5-coder-32b-instruct --out tmp/provider-x.json
 
 ./venv/bin/python -m backend_fingerprint identify tmp/provider-x.json
 ./venv/bin/python -m backend_fingerprint compare tmp/provider-x.json qwen2.5-coder-32b@bf16
@@ -114,10 +114,10 @@ export PROVIDER_KEY=...
 
 # модель с префиксом бэкенда; префикс обрезается перед запросом к API
 ./venv/bin/python -m backend_fingerprint collect --root ~/.ba \
-  --model vendor.qwen-coder-32b --label provider-x
+  --model vendor.qwen-coder-32b --canonical qwen2.5-coder-32b-instruct
 # явный бэкенд вместо префикса
 ./venv/bin/python -m backend_fingerprint collect --root ~/.ba \
-  --backend vendor --model qwen-coder-32b --label provider-x
+  --backend vendor --model qwen-coder-32b --canonical qwen2.5-coder-32b-instruct
 # без --root корень ищется в cwd (adapter.yaml/adapter.env), затем в ~/.ba
 ./venv/bin/python -m backend_fingerprint stability --model local.Qwen/Qwen2.5-Coder-32B-Instruct --runs 5
 ```
@@ -228,7 +228,7 @@ backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 ### 3f. Выводы по модели
 
 ```bash
-./venv/bin/python -m backend_fingerprint library import tmp/old-json          # снимки, снятые до появления журнала
+./venv/bin/python -m backend_fingerprint library import старый.json --canonical qwen3.8-27b   # снимок, снятый до появления базы
 ./venv/bin/python -m backend_fingerprint library trust RUN_ID --note "веса с Hugging Face, IQ3"
 ./venv/bin/python -m backend_fingerprint report qwen3.8-flash-next
 ./venv/bin/python -m backend_fingerprint models list
@@ -236,7 +236,7 @@ backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 
 Прогоны одной модели у разных провайдеров собираются под каноническим именем, по ним считается эталон. `report`
 показывает, чем провайдер отличается от него, моделью или обслуживанием, и какие другие имена от модели не отличить.
-Если по имени у провайдера модель не узнать, задайте её при сборе: `collect --model default --canonical qwen3.8-27b-iq3_xxs`.
+Каноническое имя задаётся при сборе, со сборкой или без: `collect --model default --canonical qwen3.8-27b-iq3_xxs`.
 Каждый новый снимок `collect` и `scan` сразу сравнивают со всем накопленным; для старого прогона есть `report --run ID`.
 Без доверенных прогонов эталоном служит согласие не менее чем трёх провайдеров (ADR-0015).
 
@@ -250,6 +250,8 @@ backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 
 Если новой версии нужна другая схема, база обновится и сама при первой записи: с предупреждением, копией рядом и
 сверкой данных (ADR-0016). Вернуть прежнюю базу: `db restore <файл .bak>`.
+
+Устройство базы и примеры запросов — в [docs/db.md](docs/db.md).
 
 ### 4. Стабильность и дополнительная диагностика
 

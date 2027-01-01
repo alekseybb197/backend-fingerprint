@@ -26,11 +26,11 @@ def scan_env(tmp_path, monkeypatch):
             "broken": {"base_url": FAKE_BASE, "api_key_env": "MISSING_KEY_FOR_TEST"},
         },
         "models": [
-            {"label": "alpha@bf16", "endpoint": "local", "model": "alpha", "trusted": True},
-            {"label": "beta@bf16", "endpoint": "local", "model": "beta", "trusted": True},
-            {"label": "prov/alpha", "endpoint": "prov", "model": "alpha-q", "reference": "alpha@bf16"},
-            {"label": "prov/mystery", "endpoint": "prov", "model": "beta"},
-            {"label": "broken/x", "endpoint": "broken", "model": "alpha"},
+            {"label": "alpha@bf16", "endpoint": "local", "model": "alpha", "canonical": "alpha", "trusted": True},
+            {"label": "beta@bf16", "endpoint": "local", "model": "beta", "canonical": "beta", "trusted": True},
+            {"label": "prov/alpha", "endpoint": "prov", "model": "alpha-q", "canonical": "alpha", "reference": "alpha@bf16"},
+            {"label": "prov/mystery", "endpoint": "prov", "model": "beta", "canonical": "beta"},
+            {"label": "broken/x", "endpoint": "broken", "model": "alpha", "canonical": "alpha"},
         ],
     }
     path = tmp_path / "models.yaml"
@@ -86,13 +86,13 @@ def test_rescan_trusted_checks_drift_and_skip_existing(scan_env):
 
 def test_scan_config_validation(tmp_path):
     bad = {"endpoints": {"a": {"base_url": "http://x/v1"}},
-           "models": [{"label": "m", "endpoint": "nope", "model": "x"}]}
+           "models": [{"label": "m", "endpoint": "nope", "model": "x", "canonical": "x"}]}
     p = tmp_path / "m.yaml"
     p.write_text(yaml.safe_dump(bad))
     with pytest.raises(ValueError, match="неизвестные endpoint"):
         load_scan_config(p)
     dup = {"endpoints": {"a": {"base_url": "http://x/v1"}},
-           "models": [{"label": "m", "endpoint": "a", "model": "x"}, {"label": "m", "endpoint": "a", "model": "y"}]}
+           "models": [{"label": "m", "endpoint": "a", "model": "x", "canonical": "x"}, {"label": "m", "endpoint": "a", "model": "y", "canonical": "y"}]}
     p.write_text(yaml.safe_dump(dup))
     with pytest.raises(ValueError, match="повторяющиеся label"):
         load_scan_config(p)
@@ -142,6 +142,9 @@ def test_scan_canonical_field():
     assert ModelSpec(label="a", endpoint="e", model="default", canonical="qwen3.8-27b").canonical == "qwen3.8-27b"
     with pytest.raises(ValueError, match="каноническое имя"):
         ModelSpec(label="a", endpoint="e", model="default", canonical=" ")
+    with pytest.raises(ValueError, match="модель a: задайте canonical"):
+        ModelSpec(label="a", endpoint="e", model="default")
+    assert ModelSpec(endpoint="airu", model="qwen/qwen3.8-flash", canonical="q").label == "airu-qwen-qwen3.8-flash"
 
 
 def test_scan_reports_similarity_to_everything(scan_env):

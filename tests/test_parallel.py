@@ -1,7 +1,6 @@
 """Одновременный сбор несколькими процессами: ни один результат не теряется и не подменяется (ADR-0017)."""
 from __future__ import annotations
 
-import json
 import multiprocessing
 import sqlite3
 from contextlib import closing
@@ -11,7 +10,7 @@ import pytest
 from backend_fingerprint import reference
 from backend_fingerprint import storage
 from backend_fingerprint.fingerprint import Fingerprint, file_stamp
-from backend_fingerprint.storage import ObservationStore, StaleReference, database_path, read_snapshots, record_run
+from backend_fingerprint.storage import ObservationStore, StaleReference, database_path, read_fingerprints, record_run
 from test_reference import put, snap
 
 START = dict(provider="p", base_url="https://x.test/v1", model="m", requested_model="m", label="l", trusted=False)
@@ -39,8 +38,8 @@ def test_processes_create_one_database(tmp_path, attempt):
     for j in jobs:
         j.join()
     assert results == [(True, [])] * 4
-    stored = read_snapshots(path)
-    assert len(stored) == 4 and all(json.loads(data)["id"] == run_id for run_id, data in stored)
+    stored = read_fingerprints(path)
+    assert sorted(fp.id for fp in stored) == sorted(snap(1, n).id for n in range(4))
     with ObservationStore(path) as store:
         assert store.models()[0]["reference"]["runs_count"] == 4
 
@@ -62,7 +61,8 @@ def test_journal_keeps_own_snapshot_when_file_is_replaced(tmp_path):
         path = mine.save(tmp_path / "same.json")
         other.save(path)  # соседний процесс с тем же --out
         store.complete_run(mine.id, mine, path)
-    assert read_snapshots(database_path(tmp_path)) == [(mine.id, mine.to_bytes())]
+    stored, = read_fingerprints(database_path(tmp_path))
+    assert stored.id == mine.id and stored.numbers == mine.numbers
 
 
 def test_result_written_meanwhile_is_not_replaced(tmp_path):
@@ -106,7 +106,7 @@ def test_run_is_recorded_after_busy_start(tmp_path, monkeypatch):
             busy.execute("COMMIT")
             rec.complete(fp, fp.save(tmp_path / "a.json"))
     assert rec.recorded and rec.canonical == "m" and "запишу прогон после сбора" in warnings[0] and len(warnings) == 1
-    assert [i for i, _ in read_snapshots(path)] == [fp.id]
+    assert [f.id for f in read_fingerprints(path)] == [fp.id]
 
 
 def test_status_finds_snapshot_of_another_run(tmp_path, capsys):
@@ -115,6 +115,9 @@ def test_status_finds_snapshot_of_another_run(tmp_path, capsys):
     with ObservationStore(database_path(tmp_path)) as store:
         put(store, tmp_path, a, "a")
         store.start_run(b.id, **START)
-        store.complete_run(b.id, b, tmp_path / "b.json", a.to_bytes())
+        store.complete_run(b.id, b, tmp_path / "b.json")
+        with store.conn as db:
+            db.execute("UPDATE measurements SET (data, sha256)=(SELECT data, sha256 FROM measurements WHERE run_id=?) WHERE run_id=?",
+                       (a.id, b.id))
     assert cli.main(["db", "status", "--library", str(tmp_path)]) == 1
     assert f"прогон {b.id}: сохранён чужой снимок {a.id}" in capsys.readouterr().out

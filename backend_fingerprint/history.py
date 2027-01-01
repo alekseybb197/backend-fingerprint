@@ -55,16 +55,16 @@ def _changes(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
     return out
 
 
-Snapshot = Callable[[str], bytes | None]
+Snapshot = Callable[[str], Fingerprint | None]
 
 
 def _load(run: dict[str, Any], stored: Snapshot | None = None) -> Fingerprint | str:
     """Снимок прогона из базы или файла либо причина, по которой сравнивать нельзя."""
     try:
-        if stored and (data := stored(run["id"])) is not None:
-            return Fingerprint.parse(data, run["id"])
+        if stored and (fp := stored(run["id"])) is not None:
+            return fp
     except (StorageError, ValueError) as e:
-        return f"снимок в журнале не читается: {e}"
+        return f"замеры в базе не читаются: {e}"
     path = Path(run["file_path"] or "")
     if not path.is_file():
         return "файл снимка не найден"

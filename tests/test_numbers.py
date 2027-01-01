@@ -267,7 +267,7 @@ def test_cli_consensus(snapshots, tmp_path, capsys):
 
 def test_cli_collects_only_chosen_sections(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "ChatClient", lambda *a, **kw: ChatClient(*a, **kw, http=fake_http(), own_http=True))
-    base = ["collect", "--base-url", "http://x/v1", "--model", "alpha", "--label", "x", "--library", str(tmp_path), "-q"]
+    base = ["collect", "--canonical", "alpha", "--base-url", "http://x/v1", "--model", "alpha", "--label", "x", "--library", str(tmp_path), "-q"]
     assert cli.main([*base, "--only", "numbers"]) == 0
     fp = Fingerprint.load(next(tmp_path.glob("*.json")))
     assert len(fp.numbers) == 18 and not fp.samples and not fp.logprobs and not fp.agent

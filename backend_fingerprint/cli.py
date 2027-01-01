@@ -24,10 +24,10 @@ from backend_fingerprint.client import APIError, ChatClient, sanitize_url
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
 from backend_fingerprint.family import describe_family, family_name, rank_families
-from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, check_canonical, file_stamp, new_fingerprint_id
+from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, check_canonical, default_label, file_stamp, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.progress import Display
-from backend_fingerprint.storage import ObservationStore, StorageError, database_path, misplaced_snapshots, read_snapshots, record_run
+from backend_fingerprint.storage import ObservationStore, StorageError, database_path, damaged_measurements, full_files, read_fingerprints, record_run
 from backend_fingerprint.thinking import ThinkingError
 
 EXIT = {"pass": 0, "warn": 3, "fail": 2, "inconclusive": 4}
@@ -129,6 +129,7 @@ def _canonical_arg(raw: str) -> str:
 
 async def _collect(a: argparse.Namespace) -> int:
     suite, base_url, model, api_key, extra, provider = _endpoint_args(a)
+    a.label = a.label or default_label(provider, model)
     db_path = database_path(_library_dir(a))
     run_id = new_fingerprint_id(a.label)
     out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{run_id}.json"
@@ -145,7 +146,7 @@ async def _collect(a: argparse.Namespace) -> int:
                     fp = await collect(client, suite, label=a.label, trusted=a.trusted,
                                        concurrency=a.concurrency, thinking=a.thinking,
                                        recheck=not a.no_recheck, run_id=run_id, track=track)
-        fp.canonical_model = a.canonical or record.given_name
+        fp.canonical_model = a.canonical
         wanted, out = out, fp.save(out, before=before)
         if out != wanted:
             _warn(f"{wanted} за время сбора записал другой процесс, снимок сохранён рядом: {out}")
@@ -246,16 +247,17 @@ def _library_unpack(a: argparse.Namespace) -> int:
         raise CLIError(f"журнала нет: {path}")
     out.mkdir(parents=True, exist_ok=True)
     written = skipped = 0
-    for run_id, data in read_snapshots(path):
+    for fp in read_fingerprints(path):
         # id берётся из чужой базы: имя файла не должно вывести за пределы каталога.
-        if run_id.startswith(".") or re.search(r"[/\\:\x00-\x1f]", run_id):
-            raise CLIError(f"недопустимый id снимка: {run_id!r}")
-        target = out / f"{run_id}.json"
+        if fp.id.startswith(".") or re.search(r"[/\\:\x00-\x1f]", fp.id):
+            raise CLIError(f"недопустимый id снимка: {fp.id!r}")
+        target = out / f"{fp.id}.json"
         if target.exists():
             skipped += 1
             continue
-        target.write_bytes(data)
+        fp.save(target)
         written += 1
+    print("в файлах только данные для сравнения: полные снимки в базе не хранятся")
     print(f"{out}: записано {written}, уже были на месте {skipped}")
     return 0
 
@@ -341,7 +343,7 @@ def _calibrate(a: argparse.Namespace) -> int:
 
 def _fingerprint_show(a: argparse.Namespace) -> int:
     fp = _load_fp(a.ref, a.library)
-    overview = summary.build(fp)  # пересчитывается: сводка в файле могла быть сделана старой версией
+    overview = summary.of(fp)  # пересчитывается: сводка в файле могла быть сделана старой версией
     result = {"summary": overview} | fp.model_dump(include={"id", "label", "schema_version", "trusted", "created_at", "endpoint",
                                     "capabilities", "planned_probes", "collection", "errors", "notices"})
     result["probe_counts"] = {"tok": len(fp.tokenizer_deltas), "lp": len(fp.logprobs),
@@ -399,7 +401,7 @@ def _template(a: argparse.Namespace) -> int:
 def _history(a: argparse.Namespace) -> int:
     with _open_store(a) as store:
         pairs = history.build(store.runs(model=a.model, provider=a.provider), drift=a.drift, limit=a.limit,
-                              stored=store.snapshot)
+                              stored=store.fingerprint)
     if a.json:
         print(json.dumps(pairs, ensure_ascii=False, indent=2))
     elif not pairs:
@@ -472,7 +474,9 @@ def _db_status(path: Path, as_json: bool) -> int:
                      "pending": [{"version": m.version, "name": m.name} for m in state.pending],
                      "problems": [] if state.empty else migrations.problems(db, state.version)}
             if state.version >= 2 and not info["problems"]:
-                info["problems"] = misplaced_snapshots(db)
+                info["problems"] = damaged_measurements(db, state.version)
+            if not state.empty:
+                info["files"] = full_files(db, path.parent)
         finally:
             db.close()
     except (StorageError, sqlite3.Error) as e:
@@ -495,6 +499,8 @@ def _db_status(path: Path, as_json: bool) -> int:
         print(f"❗ {text}")
     if info["version"] is not None and not info["problems"]:
         print("целостность: в порядке")
+    if f := info.get("files"):
+        print(f"файлы полных снимков: на месте {f['present']}, не найдено {f['missing']}, изменено {f['changed']}")
     for b in info["backups"]:
         print(f"копия: {b['file']}, {b['bytes'] / 1024:.0f} КБ")
     return 1 if info["problems"] else 0
@@ -557,7 +563,7 @@ def _library_import(a: argparse.Namespace) -> int:
         for f in files:
             try:
                 name = store.import_file(f, a.provider, a.canonical)
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, StorageError) as e:
                 print(f"не добавлен {f}: {' '.join(str(e).split())[:200]}", file=sys.stderr)
                 failed += 1
                 continue
@@ -701,10 +707,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
     endpoint_args(c, 1.0)
-    c.add_argument("--label", required=True, help="метка модели")
+    c.add_argument("--label", help="метка снимка; по умолчанию «провайдер-модель»")
     c.add_argument("--no-report", action="store_true", help="не сравнивать снимок с накопленными данными")
-    c.add_argument("--canonical", type=_canonical_arg, metavar="NAME",
-                   help="каноническое имя модели, если по имени у провайдера его не узнать; запоминается для этой пары")
+    c.add_argument("--canonical", type=_canonical_arg, metavar="NAME", required=True,
+                   help="каноническое имя модели, по нему прогоны сравниваются; сборку можно указать суффиксом: qwen3.8-27b-q4_k_m")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
     c.add_argument("--no-agent", action="store_true", help="не проверять работу с инструментами")
     c.add_argument("--no-numbers", action="store_true", help="не снимать числовую пробу")
@@ -835,7 +841,7 @@ def build_parser() -> argparse.ArgumentParser:
     lib_arg(lt)
     li = lsub.add_parser("import", help="добавить в журнал снимки JSON, снятые без него")
     li.add_argument("files", nargs="+", help="файлы или каталоги")
-    li.add_argument("--canonical", type=_canonical_arg, metavar="NAME", help="каноническое имя модели для всех этих снимков")
+    li.add_argument("--canonical", type=_canonical_arg, metavar="NAME", help="каноническое имя модели для всех этих снимков; обязательно, если в снимке его нет")
     li.add_argument("--provider", help="имя провайдера; по умолчанию определяется по адресу")
     lib_arg(li)
     lu = lsub.add_parser("unpack", help="выгрузить снимки из SQLite-журнала в файлы JSON")

@@ -171,8 +171,17 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.\-]+", "-", text).strip("-")
+
+
+def default_label(provider: str, model: str) -> str:
+    """Метка «провайдер-модель»: общая для повторных прогонов, время добавляется только в id и имя файла."""
+    return f"{_slug(re.sub(r'^https?://|/v1/?$', '', provider))}-{_slug(model)}"[:120]
+
+
 def new_fingerprint_id(label: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9_.\-]+", "-", label).strip("-")[:60] or "fp"
+    slug = _slug(label)[:60] or "fp"
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"{slug}-{ts}-{secrets.token_hex(3)}"
 
@@ -205,6 +214,11 @@ def canonical_model(name: str) -> tuple[str, str]:
     return key, "-".join(build)
 
 
+def build_alias(alias: str, variant: str) -> str:
+    """Имя у провайдера вместе со сборкой, если само имя её не называет: «default [q4_k_m]»."""
+    return alias if not variant or canonical_model(alias)[1] == variant else f"{alias} [{variant}]"
+
+
 def check_canonical(name: str) -> str:
     """Имя, заданное человеком: сборка остаётся в записи, а пустое или непечатное отвергается до сбора."""
     name = name.strip()
@@ -224,16 +238,8 @@ class Library:
         items: dict[str, Fingerprint] = {}
         d = Path(path)
         if d.is_file():
-            from backend_fingerprint.storage import read_snapshots  # storage сам импортирует этот модуль
-            sources = [(f"{d}:{run_id}", data) for run_id, data in read_snapshots(d)]
-            for name, data in sources:
-                try:
-                    fp = Fingerprint.parse(data, name)
-                except ValueError as e:
-                    log.warning("пропускаю %s: %s", name, e)
-                    continue
-                items[fp.id] = fp
-            return cls(items)
+            from backend_fingerprint.storage import read_fingerprints  # storage сам импортирует этот модуль
+            return cls({fp.id: fp for fp in read_fingerprints(d)})
         if d.is_dir():
             for f in sorted(d.glob("*.json")):
                 try:

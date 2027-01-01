@@ -6,18 +6,21 @@ MIGRATIONS. Новая база проходит те же шаги с нуля,
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 import shutil
 import sqlite3
 import time
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from backend_fingerprint import __version__
-from backend_fingerprint.fingerprint import canonical_model, utcnow
+from backend_fingerprint import __version__, measurements, summary
+from backend_fingerprint.fingerprint import Fingerprint, canonical_model, utcnow
 
 LOG_SINCE = 4          # с этой версии база хранит историю обновлений
 BUSY_TIMEOUT_MS = 30_000  # обычное ожидание соседнего процесса
@@ -155,17 +158,36 @@ CREATE TABLE schema_migrations (
 """
 
 
+V5 = """
+CREATE TABLE measurements (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    format INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    data BLOB NOT NULL
+);
+ALTER TABLE runs ADD COLUMN variant TEXT NOT NULL DEFAULT '';
+CREATE VIEW pairs AS
+    SELECT replace(replace(replace(replace(replace(p.name, 'https://', ''), 'http://', ''), '/v1', ''), '/', '-'), ':', '-')
+           || '-' || replace(replace(r.alias, '/', '-'), ':', '-') AS pair, p.name AS provider, r.alias AS alias, m.canonical_name AS model, r.variant AS variant,
+           count(*) AS runs, sum(r.status = 'complete') AS complete, sum(r.trusted_source) AS trusted,
+           min(r.created_at) AS first_run, max(r.created_at) AS last_run
+    FROM runs r JOIN providers p ON p.id = r.provider_id JOIN models m ON m.id = r.model_id
+    GROUP BY r.provider_id, r.alias, r.model_id, r.variant;
+"""
+
+
 def model_id_of(db: sqlite3.Connection, name: str) -> int:
     db.execute("INSERT OR IGNORE INTO models(canonical_name) VALUES (?)", (name,))
     return db.execute("SELECT id FROM models WHERE canonical_name=?", (name,)).fetchone()[0]
 
 
 def drop_unused_models(db: sqlite3.Connection) -> None:
-    db.execute("DELETE FROM models WHERE id NOT IN (SELECT model_id FROM model_aliases) "
-               "AND id NOT IN (SELECT model_id FROM runs) AND id NOT IN (SELECT model_id FROM pair_baselines)")
+    reserved = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pair_baselines'").fetchone()
+    db.execute("DELETE FROM models WHERE id NOT IN (SELECT model_id FROM model_aliases) AND id NOT IN (SELECT model_id FROM runs)"
+               + (" AND id NOT IN (SELECT model_id FROM pair_baselines)" if reserved else ""))
 
 
-def _canonicalize(db: sqlite3.Connection) -> None:
+def _canonicalize(db: sqlite3.Connection, ctx: Context) -> None:
     """Прежде каноническим именем служило имя у провайдера. Другое имя означает ручную связь, она сохраняется."""
     aliases = db.execute("SELECT a.provider_id, a.alias, a.model_id, m.canonical_name FROM model_aliases a "
                          "JOIN models m ON m.id=a.model_id").fetchall()
@@ -184,10 +206,79 @@ def _canonicalize(db: sqlite3.Connection) -> None:
     drop_unused_models(db)
 
 
-def _start_log(db: sqlite3.Connection) -> None:
+def _start_log(db: sqlite3.Connection, ctx: Context) -> None:
     """Прежние шаги выполнены до появления истории: когда именно, неизвестно, и выдумывать дату нельзя."""
     db.executemany("INSERT INTO schema_migrations(version, name) VALUES (?, ?)",
                    [(m.version, m.name) for m in MIGRATIONS if m.version < LOG_SINCE])
+
+
+def snapshot_file(file_path: str | None, run_id: str, directory: Path | None) -> Path | None:
+    """Файл полного снимка: по записанному пути или рядом с базой, если их перенесли вместе."""
+    beside = [directory / Path(file_path).name] if directory and file_path else []
+    return next((p for p in (*([Path(file_path)] if file_path else []), *beside) if p.is_file()), None)
+
+
+def _keep_measurements(db: sqlite3.Connection, ctx: Context) -> None:
+    """Вместо полного снимка в базе остаются замеры для сравнения, полный снимок живёт в файле.
+
+    Если файла нет или он изменён, снимок сначала выгружается в каталог from-database: терять единственную копию нельзя.
+    """
+    rows = db.execute("SELECT s.run_id, s.data, r.file_path, r.file_sha256, a.variant FROM snapshots s JOIN runs r ON r.id=s.run_id "
+                      "LEFT JOIN model_aliases a ON a.provider_id=r.provider_id AND a.alias=r.alias").fetchall()
+    saved = 0
+    for run_id, blob, file_path, sha256, variant in rows:
+        try:
+            raw, suffix = zlib.decompress(blob), "json"
+        except zlib.error:
+            raw, suffix = blob, "zlib"
+        file = snapshot_file(file_path, run_id, ctx.directory)
+        if ctx.directory and (file is None or file.read_bytes() != raw):
+            safe = run_id if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*", run_id) else hashlib.sha256(run_id.encode()).hexdigest()
+            target = ctx.directory / "from-database" / f"{safe}.{suffix}"
+            if not (target.is_file() and target.read_bytes() == raw):
+                if target.exists():
+                    target = target.with_name(f"{safe}-{hashlib.sha256(raw).hexdigest()[:8]}.{suffix}")
+                target.parent.mkdir(exist_ok=True)
+                target.write_bytes(raw)
+            saved += 1
+            if suffix == "json" and hashlib.sha256(raw).hexdigest() == sha256:
+                db.execute("UPDATE runs SET file_path=? WHERE id=?", (str(target), run_id))
+        try:
+            if hashlib.sha256(raw).hexdigest() != sha256:
+                raise ValueError("не сходится с хешем")
+            fp = Fingerprint.parse(raw, run_id)
+            if fp.id != run_id:
+                raise ValueError(f"лежит чужой снимок {fp.id}")
+        except ValueError as e:
+            ctx.notes.append(f"прогон {run_id} больше не участвует в сравнении: {' '.join(str(e).split())[:200]}")
+            continue
+        store_measurements(db, run_id, fp)
+        db.execute("UPDATE runs SET variant=? WHERE id=?", (canonical_model(fp.canonical_model)[1] or variant or "", run_id))
+    db.execute("UPDATE runs SET variant=coalesce((SELECT a.variant FROM model_aliases a WHERE a.provider_id=runs.provider_id "
+               "AND a.alias=runs.alias), '') WHERE id NOT IN (SELECT run_id FROM measurements)")
+    db.execute("DROP TABLE snapshots")
+    # Таблицы, заведённые впрок и ни разу не заполнявшиеся.
+    if not any(db.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in ("evaluations", "baseline_runs", "pair_baselines")):
+        for table in ("evaluations", "baseline_runs", "pair_baselines"):
+            db.execute(f"DROP TABLE {table}")
+    if saved:
+        ctx.notes.append(f"полных снимков без своего файла: {saved}, они выгружены в {ctx.directory / 'from-database'}")
+
+
+def store_measurements(db: sqlite3.Connection, run_id: str, fp: Fingerprint) -> None:
+    """Записывает замеры прогона и его сводку: позже по замерам её не собрать."""
+    data = measurements.encode(fp)
+    db.execute("INSERT INTO measurements(run_id, format, sha256, data) VALUES (?, ?, ?, ?)",
+               (run_id, measurements.FORMAT, hashlib.sha256(data).hexdigest(), zlib.compress(data, 9)))
+    db.execute("UPDATE runs SET summary_json=? WHERE id=?",
+               (json.dumps(summary.of(fp), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False), run_id))
+
+
+@dataclass
+class Context:
+    """Окружение шага: каталог базы (None для копии в памяти) и сообщения человеку."""
+    directory: Path | None = None
+    notes: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -195,7 +286,8 @@ class Migration:
     version: int
     name: str
     sql: str
-    data: Callable[[sqlite3.Connection], None] | None = None  # перенос данных после изменения таблиц
+    data: Callable[[sqlite3.Connection, Context], None] | None = None  # перенос данных после изменения таблиц
+    rewrites: tuple[str, ...] = ()  # исходные данные, которые шаг меняет намеренно: «таблица» или «таблица.столбец»
 
 
 MIGRATIONS = (
@@ -203,16 +295,18 @@ MIGRATIONS = (
     Migration(2, "сжатые копии снимков", V2),
     Migration(3, "канонические имена и эталоны моделей", V3, _canonicalize),
     Migration(4, "история обновлений базы", V4, _start_log),
+    Migration(5, "в базе только замеры для сравнения", V5, _keep_measurements,
+              ("snapshots", "runs.summary_json", "runs.file_path")),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 
 
-def _apply(db: sqlite3.Connection, m: Migration) -> None:
+def _apply(db: sqlite3.Connection, m: Migration, ctx: Context | None = None) -> None:
     for statement in m.sql.split(";"):  # executescript завершил бы открытую транзакцию
         if statement.strip():
             db.execute(statement)
     if m.data:
-        m.data(db)
+        m.data(db, ctx or Context())
 
 
 # --- состояние --------------------------------------------------------------
@@ -304,14 +398,19 @@ PROTECTED = {
              "file_sha256", "suite_sha256", "context_sha256", "trusted_source", "trust_note", "coverage", "errors_count",
              "summary_json", "error"),
     "snapshots": ("run_id", "data"),
+    "measurements": ("run_id", "format", "sha256", "data"),
 }
 
 
-def digest(db: sqlite3.Connection, columns: dict[str, list[str]] | None = None) -> tuple[dict[str, list[str]], dict[str, str]]:
-    """Хеши исходных данных по таблицам. columns — столбцы, взятые до обновления: новые в сверку не входят."""
-    if columns is None:
-        actual = _tables(db)
-        columns = {t: [c for c in wanted if c in actual[t]] for t, wanted in PROTECTED.items() if t in actual}
+def _watched(db: sqlite3.Connection, steps: list[Migration]) -> dict[str, list[str]]:
+    """Столбцы исходных данных, которые есть до обновления и которые шаги не меняют намеренно."""
+    actual, free = _tables(db), {x for m in steps for x in m.rewrites}
+    return {t: [c for c in wanted if c in actual[t] and f"{t}.{c}" not in free]
+            for t, wanted in PROTECTED.items() if t in actual and t not in free}
+
+
+def digest(db: sqlite3.Connection, columns: dict[str, list[str]]) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Хеши исходных данных по таблицам."""
     out = {}
     for table, names in columns.items():
         h = hashlib.sha256()
@@ -387,12 +486,13 @@ def migrate(db: sqlite3.Connection, path: Path | None, warn: Callable[[str], Non
                 warn(f"копия базы до обновления: {saved}")
             if not state.empty and state.version and (bad := problems(db, state.version)):
                 raise StorageError("; ".join(bad))
-            columns, before = digest(db)
+            columns, before = digest(db, _watched(db, state.pending))
             done = []
+            ctx = Context(path.parent.resolve() if path else None)
             for m in state.pending:
                 started = time.monotonic()
                 try:
-                    _apply(db, m)
+                    _apply(db, m, ctx)
                 except Exception as e:
                     raise StorageError(f"шаг {m.version} «{m.name}»: {type(e).__name__}: {e}") from e
                 spent = round((time.monotonic() - started) * 1000)
@@ -415,8 +515,14 @@ def migrate(db: sqlite3.Connection, path: Path | None, warn: Callable[[str], Non
         raise StorageError(f"{where}: обновление отменено, база осталась прежней: {e}{kept}") from None
     finally:
         db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    for note in ctx.notes:
+        warn(note)
     if saved:
-        warn(f"база обновлена до схемы {SCHEMA_VERSION}, прогоны и снимки сверены")
+        try:
+            db.execute("VACUUM")  # место удалённых таблиц; если база занята, его займут новые записи
+        except sqlite3.OperationalError:
+            pass
+        warn(f"база обновлена до схемы {SCHEMA_VERSION}, исходные данные сверены")
     return inspect_version(db, where)
 
 

@@ -21,10 +21,10 @@ from backend_fingerprint import integrity, numbers, stats, summary
 from backend_fingerprint.compare import Thresholds, _common, compare, fingerprint_distance
 from backend_fingerprint.consensus import _cliques
 from backend_fingerprint.family import SERVER_DEPENDENT
-from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, LatencyStats
+from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, LatencyStats, build_alias
 from backend_fingerprint.storage import ObservationStore, StaleReference, StorageError
 
-METHOD = 1             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
+METHOD = 2             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
 MIN_PROVIDERS = 3      # меньшее число провайдеров большинства не образует
 MAX_RUNS = 5           # последних ответов источника на одну пробу: старые описывают прежнее состояние провайдера
 MAX_TEXTS, MAX_REPEATS = 48, 6  # семплов и повторов logprobs на пробу от одного источника
@@ -67,7 +67,8 @@ class Run:
 
     @property
     def source(self) -> tuple[str, str]:
-        return self.provider, self.alias
+        """Источник прогона. Разные сборки одной модели — разные источники, усреднять их вместе нельзя."""
+        return self.provider, build_alias(self.alias, self.variant)
 
     @cached_property
     def unusable(self) -> str | None:
@@ -324,7 +325,7 @@ def outliers(runs: list[Run], th: Thresholds | None = None) -> list[dict[str, An
     accepted: list[Run] = []
     out = []
     for r in trusted:
-        item = {"run": r.fp.id, "provider": r.provider, "alias": r.alias, "variant": r.variant, "signals": [],
+        item = {"run": r.fp.id, "provider": r.provider, "alias": r.source[1], "variant": r.variant, "signals": [],
                 "compared_with": len(accepted), "builds": sorted({a.variant for a in accepted})}
         if why := r.unusable:
             out.append(item | {"status": "unusable", "reason": why})
@@ -375,7 +376,7 @@ def parameters(ref: Reference) -> dict[str, Any]:
         if len(ids) >= Thresholds().numbers_min_prompts:
             noise.setdefault("numbers", []).append(
                 numbers.compare({i: a.numbers[i] for i in ids}, {i: b.numbers[i] for i in ids})["separation"])
-    speed = [s for fp in fps if (s := summary.build(fp)["speed"]).get("effective_tps")]
+    speed = [s for fp in fps if (s := summary.of(fp)["speed"]).get("effective_tps")]
     garbage = [d["flagged"] / d["total"] for fp in fps if fp.samples and (d := integrity.inspect(fp.samples))]
     out: dict[str, Any] = {
         "runs": len(fps), "providers": len({s[0] for s in ref.sources}),
@@ -407,7 +408,7 @@ def _serving(runs: list[Run]) -> list[dict[str, Any]]:
     """Замечания сводок пары: код, текст последнего прогона и число прогонов, где замечание есть."""
     found: dict[str, dict[str, Any]] = {}
     for r in runs:
-        for f in summary.build(r.fp)["findings"]:
+        for f in summary.of(r.fp)["findings"]:
             if f["level"] in ("alert", "warn") and f["code"] not in ("renamed_model", "errors"):
                 seen = found.setdefault(f["code"], {"code": f["code"], "runs": 0})
                 seen["runs"] += 1
@@ -458,7 +459,7 @@ def resemblance(ref: Reference, runs: list[Run], th: Thresholds | None = None) -
                                            {i: base.number_answer(i) for i in ids})["separation"]
     beyond = [k for k, v in comps.items() if v > REPEAT_LIMITS[k]]
     agree = relation(e) == "agree"
-    return {"provider": runs[0].provider, "alias": runs[0].alias, "canonical": runs[0].canonical,
+    return {"provider": runs[0].provider, "alias": runs[0].source[1], "canonical": runs[0].canonical,
             # indistinguishable — все различия не больше обычных для повтора; close — тесты разницы не нашли, но она есть.
             "indistinguishable": agree and not beyond, "close": agree and bool(beyond), "beyond_repeats": beyond,
             "same_signals": e["same"], "different_signals": e["model"],
@@ -522,7 +523,7 @@ def run_report(runs: list[Run], run_id: str, th: Thresholds | None = None) -> di
     th = th or Thresholds()
     current = next(r for r in runs if r.fp.id == run_id)
     past = [r for r in runs if r.fp.id != run_id and not r.unusable]
-    out: dict[str, Any] = {"run": run_id, "model": current.canonical, "provider": current.provider, "alias": current.alias,
+    out: dict[str, Any] = {"run": run_id, "model": current.canonical, "provider": current.provider, "alias": current.source[1],
                            "variant": current.variant, "unusable": current.unusable}
 
     same_pair = [r for r in past if (r.source, r.canonical) == (current.source, current.canonical)]
