@@ -221,6 +221,9 @@ async def collect(
     raw_tpl: dict[str, int | str] = {}
     usage_zero: list[str] = []
     numbers_lost: dict[str, dict[str, Any]] = {}
+    number_retries: Counter[str] = Counter()  # причина → сколько раз ответ пришлось запросить снова
+    full_length: Counter[str] = Counter()     # негодные ответы полной длины: они дорогие
+    spare = numbers.SPARE_ATTEMPTS
     # Пустой ответ бывает двух видов. finish_reason=stop без рассуждения — модель сама
     # завершила ответ, это наблюдение. Всё остальное (length, рассуждение без ответа,
     # неизвестная причина) — потеря данных, и в выборку она не попадает.
@@ -440,7 +443,7 @@ async def collect(
                          if (section := getattr(suite, name)) for p in section.probes}
 
     async def run(job: tuple[str, str, list[dict[str, str]], dict[str, Any]], attempt: int = 1) -> None:
-        nonlocal reasoning_seen
+        nonlocal reasoning_seen, spare
         kind, pid, messages, params = job
         try:
             # 250 чисел — это больше тысячи токенов, а весь ответ приходит одним куском.
@@ -501,7 +504,17 @@ async def collect(
                                      "text": " ".join(text.split())[:NUMBERS_EXCERPT]}
                 if thought:
                     numbers_lost[pid] |= _reasoning_note(choice, number_counts[pid])
-                if attempt < (numbers.THOUGHT_ATTEMPTS if thought else numbers.ATTEMPTS):
+                cut = not thought and reason.startswith(numbers.TOO_FEW) and choice.get("finish_reason") == "stop"
+                full_length[pid] += not cut
+                if thought:
+                    again = attempt < numbers.THOUGHT_ATTEMPTS
+                elif cut:  # модель сама закончила раньше времени, у каждого ответа это происходит независимо
+                    again = attempt < numbers.ATTEMPTS or (attempt < numbers.SHORT_ATTEMPTS and spare > 0)
+                    spare -= again and attempt >= numbers.ATTEMPTS
+                else:
+                    again = full_length[pid] < numbers.ATTEMPTS
+                if again:
+                    number_retries[reason.split(":")[0]] += 1
                     await run(job, attempt + 1)
         elif kind == "beh":
             if not res.choices:
@@ -628,12 +641,16 @@ async def collect(
         fp.template = {k: v if v == template.ERROR else v - fp.tokenizer_baseline
                        for k, v in sorted(raw_tpl.items())}
     fp.numbers = dict(sorted(fp.numbers.items()))
+    if number_retries:
+        fp.collection["numbers_retries"] = dict(number_retries.most_common())
     if numbers_lost:
         # Начало ответа сохраняется: иначе не понять, почему модель не справилась с просьбой.
         fp.collection["numbers_rejected"] = dict(sorted(numbers_lost.items()))
         why = Counter(x["reason"].split(":")[0] for x in numbers_lost.values())
-        fp.notices.append(f"num: не годятся {len(numbers_lost)} из {len(number_counts)} ответов "
-                          f"({', '.join(f'{r} ×{n}' for r, n in why.most_common())}): {', '.join(sorted(numbers_lost))}")
+        got = len(number_counts) - len(numbers_lost)
+        enough = f", для сравнения хватает {numbers.MIN_PROMPTS}" if got >= numbers.MIN_PROMPTS else ""
+        fp.notices.append(f"num: получено {got} из {len(number_counts)} рядов{enough}; не получены: {', '.join(sorted(numbers_lost))} "
+                          f"({', '.join(f'{r} ×{n}' for r, n in why.most_common())})")
     if usage_zero:
         fp.collection["usage_zero"] = sorted(usage_zero)
         fp.notices.append(f"провайдер сообщил prompt_tokens=0, пробы отброшены: {', '.join(sorted(usage_zero))}")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 
 import httpx
 import numpy as np
@@ -113,6 +114,38 @@ def test_bad_answer_is_asked_once_more_and_explained(times, kept):
     for x in lost.values():
         assert x["reason"] == "счёт по порядку" and x["attempts"] == 4 and x["text"].startswith("[1, 2, 3")
     assert any("счёт по порядку ×12" in n for n in fp.notices) is (kept == 0)
+
+
+def stopping_early(times: int):
+    """Модель, которая первые times раз обрывает ряд на 33 числах: так ведёт себя Qwen3.6 IQ3."""
+    real, seen = fake_transport(3), {}
+
+    def handler(req):
+        body = json.loads(req.content)
+        prompt = body["messages"][-1]["content"]
+        if "355" not in prompt:
+            return real.handler(req)
+        seen[prompt] = seen.get(prompt, 0) + 1
+        if seen[prompt] > times:
+            return real.handler(req)
+        row = random.Random(seen[prompt]).sample(range(1, 356), 33)
+        return httpx.Response(200, json={"model": "alpha", "choices": [
+            {"message": {"content": json.dumps(row)}, "finish_reason": "stop"}], "usage": {}})
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), seen
+
+
+@pytest.mark.parametrize("times, kept", [(3, 12), (6, 12), (99, 0)])
+def test_early_stop_is_retried_longer_but_within_budget(times, kept):
+    http, seen = stopping_early(times)
+
+    async def go():
+        async with ChatClient("http://x/v1", "alpha", http=http, own_http=True) as c:
+            return await collect(c, SUITE, label="t")
+    fp = asyncio.run(go())
+    assert len(fp.numbers) == kept and max(seen.values()) <= numbers.SHORT_ATTEMPTS
+    assert sum(seen.values()) <= 12 * numbers.ATTEMPTS + numbers.SPARE_ATTEMPTS
+    assert fp.collection["numbers_retries"] == {"мало чисел": sum(seen.values()) - 12}
+    assert any("получено 0 из 12 рядов; не получены" in n for n in fp.notices) is (kept == 0)
 
 
 def draw(rng, weights, prompts=12):

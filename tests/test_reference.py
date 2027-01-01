@@ -232,6 +232,16 @@ def test_likeness_is_graded():
     assert likeness.likeness(a, other) is None
 
 
+def test_band_follows_shown_index(monkeypatch):
+    """89,6 показывалось как 90, но со ступенью «60–90»."""
+    monkeypatch.setitem(likeness.SCALE, "samples", ((0.0, 89.6), (1.0, 89.6)))
+    for signal, value in (("_texts", 0.1), ("_logprobs", None), ("_numbers", None)):
+        monkeypatch.setattr(likeness, signal, lambda *a, value=value: value)
+    a, b = (pool([[run(1, n, "a").fp]], "m") for n in (1, 2))
+    like = likeness.likeness(a, b)
+    assert (like["index"], like["band"]) == (90, "repeat")
+
+
 def test_other_tokenizer_caps_likeness():
     a, b = (pool([[run(1, n, "a").fp]], "m") for n in (1, 2))
     for fp in (a, b):

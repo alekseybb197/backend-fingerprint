@@ -93,7 +93,8 @@ def likeness(a: Fingerprint, b: Fingerprint) -> dict[str, Any] | None:
     lost, total_tok = _tokenizer(a, b)
     if total_tok >= 8 and lost >= OTHER_TOKENIZER * total_tok:
         index = min(index, 25.0)
-    return {"index": round(index), "band": band(index), "signals": {k: round(v, 4) for k, v in signals.items()},
+    index = round(index)  # ступень — по показанному числу: иначе 89,6 выводилось как 90 со ступенью ниже
+    return {"index": index, "band": band(index), "signals": {k: round(v, 4) for k, v in signals.items()},
             "tokenizer_different": lost, "tokenizer_total": total_tok, "rough": False, "kin": _kin(lost, total_tok)}
 
 

@@ -19,6 +19,10 @@ MIN_NUMBERS, MIN_SHARE = 80, 0.55
 MAX_MONOTONE, MAX_SAME_STEP, MAX_REPEATED = 0.85, 0.4, 0.5
 MAX_OUTSIDE = 0.05        # доля чисел вне 1–355: больше — модель теряет разделители или не держит диапазон
 ATTEMPTS = 4              # столько раз запрашивается ответ, пока не подойдёт
+SHORT_ATTEMPTS = 10       # оборванный ряд стоит около сотни токенов, поэтому попыток больше
+SPARE_ATTEMPTS = 36       # сколько таких попыток сверх ATTEMPTS допустимо на весь снимок
+TOO_FEW = "мало чисел"
+MIN_PROMPTS = 8           # при меньшем числе общих промптов сравнение ненадёжно
 EXACT_PROMPTS = 14        # до стольких промптов перебираются все перестановки
 RANDOM_PERMUTATIONS = 20_000
 _TOKEN = re.compile(r"\d+|[^\W\d_]+|:")
@@ -56,7 +60,9 @@ def parse(text: str, count: int) -> tuple[list[int] | None, str | None]:
         return None, f"числа вне диапазона: {len(row) - len(best)} из {len(row)}"
     best = best[:count]
     if len(best) < max(min(MIN_NUMBERS, count), MIN_SHARE * count):
-        return None, f"мало чисел: {len(best)} из {count}"
+        # Короткие ряды нельзя ни принять, ни склеить: модель каждый раз начинает с одних и тех же чисел, и четыре
+        # начала по 30 чисел отличаются от полного ряда той же модели сильнее, чем чужая модель (0,12 против 0,05).
+        return None, f"{TOO_FEW}: {len(best)} из {count}"
     reason = _rule_made(best)
     return (None, reason) if reason else (best, None)
 
