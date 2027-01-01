@@ -71,7 +71,7 @@ def _spread(values: list[float]) -> dict[str, float] | None:
 
 def _absolute(fp: Fingerprint) -> dict[str, float]:
     """Метрики одного снимка, которые имеет смысл усреднять по провайдерам."""
-    s = summary.build(fp)
+    s = summary.of(fp)
     out = {"effective_tps": s["speed"].get("effective_tps"), "ttft_ms": s["speed"].get("ttft_ms")}
     if fp.samples:
         damage = integrity.inspect(fp.samples)

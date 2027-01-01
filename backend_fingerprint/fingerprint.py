@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import secrets
 from datetime import datetime, timezone
@@ -15,6 +16,31 @@ SCHEMA_VERSION = 2
 BLANK_POLICY = "finish_reason"
 SUPPORTED_SCHEMA_VERSIONS = {1, 2}
 log = logging.getLogger(__name__)
+
+
+Stamp = tuple[int, int, int] | tuple[()]
+
+
+def file_stamp(path: str | Path) -> Stamp:
+    """Отметка файла: по ней видно, что его заменили. Пустая — файла нет."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return ()
+    return s.st_ino, s.st_size, s.st_mtime_ns
+
+
+def _unchanged(path: Path, before: Stamp, tmp: Path) -> bool:
+    """Можно ли писать в path. Имя нового файла занимается сразу: проверку и запись второй процесс мог бы разделить."""
+    if before:
+        return file_stamp(path) in (before, ())
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        return False
+    except OSError:  # файловая система без жёстких ссылок
+        return not path.exists()
+    return True
 
 
 class EndpointInfo(BaseModel):
@@ -98,12 +124,27 @@ class Fingerprint(BaseModel):
             self.probe_hashes.pop(f"tok:{pid}", None)
         return zero
 
-    def save(self, path: str | Path) -> Path:
+    def to_bytes(self) -> bytes:
+        """Содержимое файла снимка; его же хранит журнал."""
+        return self.model_dump_json(indent=2).encode()
+
+    def save(self, path: str | Path, *, before: Stamp | None = None) -> Path:
+        """Записывает снимок целиком или никак и возвращает путь.
+
+        before — состояние файла до сбора (file_stamp). Если за это время файл записал другой процесс, его результат не
+        затирается: снимок сохраняется рядом, с id в имени.
+        """
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_text(self.model_dump_json(indent=2), encoding="utf-8")
-        tmp.replace(p)  # атомарная запись
+        # Имя своё у каждой записи: общий временный файл два процесса перемешали бы.
+        tmp = p.with_name(f".{p.name}.{os.getpid()}-{secrets.token_hex(4)}.tmp")
+        try:
+            tmp.write_bytes(self.to_bytes())
+            if before is not None and not _unchanged(p, before, tmp):
+                p = p.with_name(f"{p.stem}-{self.id}{p.suffix}")
+            tmp.replace(p)
+        finally:
+            tmp.unlink(missing_ok=True)
         return p
 
     @classmethod
@@ -130,8 +171,17 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.\-]+", "-", text).strip("-")
+
+
+def default_label(provider: str, model: str) -> str:
+    """Метка «провайдер-модель»: общая для повторных прогонов, время добавляется только в id и имя файла."""
+    return f"{_slug(re.sub(r'^https?://|/v1/?$', '', provider))}-{_slug(model)}"[:120]
+
+
 def new_fingerprint_id(label: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9_.\-]+", "-", label).strip("-")[:60] or "fp"
+    slug = _slug(label)[:60] or "fp"
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"{slug}-{ts}-{secrets.token_hex(3)}"
 
@@ -164,6 +214,11 @@ def canonical_model(name: str) -> tuple[str, str]:
     return key, "-".join(build)
 
 
+def build_alias(alias: str, variant: str) -> str:
+    """Имя у провайдера вместе со сборкой, если само имя её не называет: «default [q4_k_m]»."""
+    return alias if not variant or canonical_model(alias)[1] == variant else f"{alias} [{variant}]"
+
+
 def check_canonical(name: str) -> str:
     """Имя, заданное человеком: сборка остаётся в записи, а пустое или непечатное отвергается до сбора."""
     name = name.strip()
@@ -183,16 +238,8 @@ class Library:
         items: dict[str, Fingerprint] = {}
         d = Path(path)
         if d.is_file():
-            from backend_fingerprint.storage import read_snapshots  # storage сам импортирует этот модуль
-            sources = [(f"{d}:{run_id}", data) for run_id, data in read_snapshots(d)]
-            for name, data in sources:
-                try:
-                    fp = Fingerprint.parse(data, name)
-                except ValueError as e:
-                    log.warning("пропускаю %s: %s", name, e)
-                    continue
-                items[fp.id] = fp
-            return cls(items)
+            from backend_fingerprint.storage import read_fingerprints  # storage сам импортирует этот модуль
+            return cls({fp.id: fp for fp in read_fingerprints(d)})
         if d.is_dir():
             for f in sorted(d.glob("*.json")):
                 try:

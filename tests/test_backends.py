@@ -278,7 +278,7 @@ def test_cli_collect_routes_through_backend_config(tmp_path, capsys, monkeypatch
     capture = _fake_client(monkeypatch)
     out = tmp_path / "out"
     out.mkdir()
-    rc = cli.main(["collect", "--root", str(root), "--model", "local.alpha", "--label", "alpha@test",
+    rc = cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--model", "local.alpha", "--label", "alpha@test",
                    "--suite", str(suite_path), "--probe-fraction", "1", "--out", str(out)])
     assert rc == 0, capsys.readouterr().err
     assert capture.calls == [(FAKE_BASE, "alpha")]
@@ -287,7 +287,7 @@ def test_cli_collect_routes_through_backend_config(tmp_path, capsys, monkeypatch
 
     # без префикса — fallback на первый бэкенд
     capture.calls.clear()
-    rc = cli.main(["collect", "--root", str(root), "--model", "alpha", "--label", "alpha@fallback",
+    rc = cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--model", "alpha", "--label", "alpha@fallback",
                    "--suite", str(suite_path), "--probe-fraction", "1", "--out", str(out)])
     assert rc == 0
     assert capture.calls == [(FAKE_BASE, "alpha")]
@@ -300,19 +300,19 @@ def test_cli_collect_explicit_backend_and_conflicts(tmp_path, capsys, monkeypatc
     ]})
     suite_path = _setup_suite(tmp_path)
     capture = _fake_client(monkeypatch)
-    rc = cli.main(["collect", "--root", str(root), "--backend", "local", "--model", "alpha",
+    rc = cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--backend", "local", "--model", "alpha",
                    "--label", "a", "--suite", str(suite_path), "--probe-fraction", "1", "--out", str(tmp_path)])
     assert rc == 0, capsys.readouterr().err
     assert capture.calls == [(FAKE_BASE, "alpha")]
 
     # --backend вместе с --base-url — ошибка ввода
-    assert cli.main(["collect", "--base-url", FAKE_BASE, "--backend", "local", "--model", "alpha",
+    assert cli.main(["collect", "--canonical", "alpha", "--base-url", FAKE_BASE, "--backend", "local", "--model", "alpha",
                      "--label", "a", "--suite", str(suite_path)]) == 1
     # --api-key-env без --base-url — ошибка ввода
-    assert cli.main(["collect", "--root", str(root), "--api-key-env", "X", "--model", "alpha",
+    assert cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--api-key-env", "X", "--model", "alpha",
                      "--label", "a", "--suite", str(suite_path)]) == 1
     # неизвестный бэкенд
-    assert cli.main(["collect", "--root", str(root), "--backend", "nope", "--model", "alpha",
+    assert cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--backend", "nope", "--model", "alpha",
                      "--label", "a", "--suite", str(suite_path)]) == 1
     assert "nope" in capsys.readouterr().err
 
@@ -376,7 +376,7 @@ def test_cli_collect_without_out_goes_to_root_library(tmp_path, capsys, monkeypa
     write_root(root, {"backend": [{"name": "local", "base": "http://fake.local", "key": "LOCAL_KEY"}]})
     suite_path = _setup_suite(tmp_path)
     _fake_client(monkeypatch)
-    rc = cli.main(["collect", "--root", str(root), "--model", "local.alpha", "--label", "alpha@test",
+    rc = cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--model", "local.alpha", "--label", "alpha@test",
                    "--suite", str(suite_path), "--probe-fraction", "1"])
     assert rc == 0, capsys.readouterr().err
     files = list((root / "fingerprints").glob("*.json"))

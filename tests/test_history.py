@@ -26,6 +26,7 @@ def add(lib, fp, *, day: int, provider="p", **changes):
         for key in [node, *rest][:-1]:
             target = target[key]
         target[[node, *rest][-1]] = value
+    fp.collection["reduced"] = True  # сводка правлена вручную, пересобирать её нельзя
     file = fp.save(lib / f"{fp.id}.json")
     with record_run(database_path(lib), fp.id, warn=pytest.fail, provider=provider, **START) as rec:
         rec.complete(fp, file)
@@ -123,7 +124,7 @@ def test_collect_survives_broken_journal(tmp_path, monkeypatch, capsys):
     lib = tmp_path / "lib"
     database_path(lib).mkdir(parents=True)  # каталог вместо файла базы
     out = tmp_path / "snap.json"
-    args = ["collect", "--root", str(root), "--model", "local.alpha", "--label", "a", "--suite", str(suite),
+    args = ["collect", "--canonical", "alpha", "--root", str(root), "--model", "local.alpha", "--label", "a", "--suite", str(suite),
             "--library", str(lib), "--out", str(out)]
     assert cli.main(args) == 0 and out.is_file()
     captured = capsys.readouterr()

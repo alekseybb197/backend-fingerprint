@@ -6,18 +6,19 @@ import json
 import os
 import shutil
 import sqlite3
-from contextlib import closing
 import zlib
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 import yaml
 
-from backend_fingerprint import cli
+from backend_fingerprint import cli, migrations
 from backend_fingerprint.client import APIError, ChatClient
 from backend_fingerprint.fingerprint import EndpointInfo, Fingerprint
 from backend_fingerprint import history
 from backend_fingerprint.fingerprint import Library
-from backend_fingerprint.storage import ObservationStore, StorageError, database_path, read_snapshots
+from backend_fingerprint.storage import ObservationStore, StorageError, database_path, read_fingerprints
 from conftest import FAKE_BASE, SMALL_SUITE, fake_http
 
 
@@ -65,14 +66,14 @@ def test_store_appends_runs_and_deduplicates_dimensions(tmp_path):
         first = rows[0]
         assert first["trusted_source"] == 1 and first["coverage"] == 1.0
         assert first["context_sha256"] == "context-hash" and first["errors_count"] == 0
-        assert json.loads(first["summary_json"]) == {"verdict": "info"}
+        assert json.loads(first["summary_json"])["verdict"] == "без замечаний"
         path = tmp_path / f"{first['id']}.json"
         assert first["file_path"] == str(path.resolve())
         assert first["file_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
         assert db.execute("SELECT base_url FROM providers WHERE name='airu'").fetchone()[0] == \
             "https://example.test/v1"
-        assert db.execute("SELECT count(*) FROM pair_baselines").fetchone()[0] == 0
-        assert db.execute("SELECT count(*) FROM evaluations").fetchone()[0] == 0
+        assert db.execute("SELECT pair, model, runs, complete, trusted FROM pairs ORDER BY pair").fetchall()[0][:] == \
+            ("airu-qwen", "qwen", 3, 3, 1)
 
     raw = db_path.read_bytes()
     assert b"PRIVATE-URL-KEY" not in raw and b"password" not in raw
@@ -118,7 +119,7 @@ def _cli_root(tmp_path, monkeypatch):
 
 def test_cli_collect_creates_json_and_linked_sqlite_run(tmp_path, monkeypatch, capsys):
     root, suite = _cli_root(tmp_path, monkeypatch)
-    rc = cli.main(["collect", "--root", str(root), "--model", "local.alpha", "--label", "alpha@test",
+    rc = cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--model", "local.alpha", "--label", "alpha@test",
                    "--suite", str(suite), "--probe-fraction", "1", "--trusted",
                    "--extra-body", '{"password":"PRIVATE-EXTRA-BODY"}'])
     assert rc == 0, capsys.readouterr().err
@@ -148,7 +149,7 @@ def test_cli_collect_failure_is_recorded(tmp_path, monkeypatch):
         raise APIError(None, "transport error: test")
 
     monkeypatch.setattr(cli, "collect", fail)
-    rc = cli.main(["collect", "--root", str(root), "--model", "local.alpha", "--label", "alpha@test",
+    rc = cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--model", "local.alpha", "--label", "alpha@test",
                    "--suite", str(suite)])
     assert rc == 1
     with sqlite3.connect(database_path(root / "fingerprints")) as db:
@@ -173,7 +174,10 @@ def recorded(tmp_path, names=("one", "two")):
 
 
 # Что добавил каждый шаг: базы прежних версий получаются обратным ходом.
+V1_RESERVED = migrations.V1[migrations.V1.index("CREATE TABLE IF NOT EXISTS pair_baselines"):]
 UNDO = {
+    5: V1_RESERVED + migrations.V2 + "DROP VIEW pairs; DROP TABLE measurements; ALTER TABLE runs DROP COLUMN variant;"
+       "DELETE FROM schema_migrations WHERE version=5;",
     4: "DROP TABLE schema_migrations;",
     3: "DROP TABLE model_evaluations; DROP TABLE reference_runs; DROP TABLE model_references;"
        "ALTER TABLE runs DROP COLUMN alias; ALTER TABLE runs DROP COLUMN trust_note;"
@@ -185,15 +189,19 @@ UNDO = {
 def downgrade(path, version=1):
     with closing(sqlite3.connect(path)) as db:
         current = db.execute("PRAGMA user_version").fetchone()[0]
+        files = db.execute("SELECT id, file_path FROM runs WHERE status='complete'").fetchall()
         for step in range(current, version, -1):
             db.executescript(UNDO[step])
+            if step == 5:  # прежде в базе лежал весь файл
+                db.executemany("INSERT INTO snapshots VALUES (?, ?)",
+                               [(i, zlib.compress(Path(f).read_bytes())) for i, f in files if Path(f).is_file()])
+                db.commit()
         db.execute(f"PRAGMA user_version={version}")
 
 
 def test_database_alone_is_a_library(tmp_path):
     path, files = recorded(tmp_path)
-    content = {n: f.read_bytes() for n, f in files.items()}
-    assert dict(read_snapshots(path)) == content
+    assert [fp.id for fp in read_fingerprints(path)] == ["one", "two"]
     alone = tmp_path / "sent" / "any-name.db"
     alone.parent.mkdir()
     shutil.copy(path, alone)
@@ -210,7 +218,7 @@ def test_database_in_use_is_read_with_its_wal(tmp_path):
         store.start_run("live", provider="airu", base_url=FAKE_BASE, model="qwen", requested_model="qwen",
                         label="l", trusted=False)
         store.complete_run("live", fp, fp.save(tmp_path / "live.json"))
-        assert [i for i, _ in read_snapshots(path)] == ["one", "live"]
+        assert [fp.id for fp in read_fingerprints(path)] == ["one", "live"]
 
 
 def test_directory_library_still_reads_only_files(tmp_path):
@@ -223,14 +231,14 @@ def test_old_database_is_upgraded_and_packed(tmp_path):
     path, files = recorded(tmp_path, ("one", "two", "three"))
     downgrade(path)
     with pytest.raises(StorageError, match="library pack"):
-        read_snapshots(path)
+        read_fingerprints(path)
     files["two"].write_text("{}")
     files["three"].unlink()
     with ObservationStore(path) as store:
         assert len(store.runs()) == 3
         assert store.pack() == {"added": 1, "present": 0, "missing": 1, "changed": 1}
         assert store.pack()["present"] == 1
-    assert [i for i, _ in read_snapshots(path)] == ["one"]
+    assert [fp.id for fp in read_fingerprints(path)] == ["one"]
 
 
 def test_pack_finds_files_moved_with_the_database(tmp_path):
@@ -245,14 +253,15 @@ def test_pack_finds_files_moved_with_the_database(tmp_path):
 def test_damaged_copy_is_skipped(tmp_path, blob):
     path, _ = recorded(tmp_path)
     with sqlite3.connect(path) as db:
-        db.execute("UPDATE snapshots SET data=? WHERE run_id='one'", (blob,))
-    assert [i for i, _ in read_snapshots(path)] == ["two"]
+        db.execute("UPDATE measurements SET data=? WHERE run_id='one'", (blob,))
+    assert [fp.id for fp in read_fingerprints(path)] == ["two"]
 
 
 def test_unpacked_size_is_limited(tmp_path, monkeypatch):
     path, _ = recorded(tmp_path, ("one",))
     monkeypatch.setattr("backend_fingerprint.storage.MAX_SNAPSHOT_BYTES", 100)
-    assert read_snapshots(path) == []
+    with pytest.raises(StorageError, match="нет замеров"):
+        read_fingerprints(path)
 
 
 def test_drift_works_without_files(tmp_path):
@@ -262,31 +271,49 @@ def test_drift_works_without_files(tmp_path):
     with ObservationStore(path) as store:
         runs = store.runs()
         assert history.build(runs, drift=True)[0]["runs"][1]["drift"]["text"] == "файл снимка не найден"
-        assert history.build(runs, drift=True, stored=store.snapshot)[0]["runs"][1]["drift"]["verdict"]
+        assert history.build(runs, drift=True, stored=store.fingerprint)[0]["runs"][1]["drift"]["verdict"]
 
 
 def test_cli_works_with_database_only(tmp_path, capsys):
     path, files = recorded(tmp_path / "lib")
-    content = files["one"].read_bytes()
     shutil.copy(path, tmp_path / "x.sqlite3")
     lib = ["--library", str(tmp_path / "x.sqlite3")]
     assert cli.main(["compare", "one", "two", *lib]) == cli.EXIT["inconclusive"]
     assert cli.main(["library", "list", *lib]) == 0 and cli.main(["history", *lib]) == 0
     assert cli.main(["library", "unpack", str(tmp_path / "out"), *lib]) == 0
-    assert (tmp_path / "out" / "one.json").read_bytes() == content
+    assert Fingerprint.load(tmp_path / "out" / "one.json").tokenizer_deltas == {"x": 1}
     assert cli.main(["library", "pack", *lib]) == 0
     capsys.readouterr()
-    assert cli.main(["collect", "--base-url", FAKE_BASE, "--model", "m", "--label", "x", *lib]) == 1
+    assert cli.main(["collect", "--canonical", "alpha", "--base-url", FAKE_BASE, "--model", "m", "--label", "x", *lib]) == 1
     assert "должен быть каталогом" in capsys.readouterr().err
     downgrade(tmp_path / "x.sqlite3")
     assert cli.main(["library", "list", *lib]) == 1 and "library pack" in capsys.readouterr().err
 
 
 def test_unpack_refuses_unsafe_names(tmp_path, capsys):
-    path, _ = recorded(tmp_path / "lib")
-    with sqlite3.connect(path) as db:
-        db.execute("PRAGMA foreign_keys=OFF")
-        db.execute("UPDATE runs SET id='../evil' WHERE id='one'")
-        db.execute("UPDATE snapshots SET run_id='../evil' WHERE run_id='one'")
+    path, files = recorded(tmp_path / "lib")
+    with ObservationStore(path) as store:
+        store.start_run("../evil", provider="p", base_url=FAKE_BASE, model="m", requested_model="m", label="l", trusted=False)
+        store.complete_run("../evil", snapshot("../evil"), files["one"])
     assert cli.main(["library", "unpack", str(tmp_path / "out"), "--library", str(path)]) == 1
     assert not (tmp_path / "evil.json").exists()
+
+
+def test_database_keeps_only_comparison_data(tmp_path):
+    fp = snapshot("one")
+    fp.numbers, fp.samples = {"n": [1, 2, 3]}, {"s": ["ответ"]}
+    fp.agent = {"native": {"chain": [{"ok": True, "text": "ПОДРОБНОСТИ"}]}}
+    fp.errors, fp.notices = ["ПОДРОБНОСТИ ошибки"], ["ПОДРОБНОСТИ заметки"]
+    fp.collection = {"numbers_rejected": {"x": "ПОДРОБНОСТИ"}, "reasoning_share": 0.5, "traffic": {"requests": 7}}
+    fp.probe_hashes |= {"num:n": "h", "smp:s": "h", "beh:unused": "h"}
+    source = fp.save(tmp_path / "elsewhere" / "file.json")
+    with ObservationStore(database_path(tmp_path / "lib")) as store:
+        assert store.import_file(source, "p", "qwen-q8_0") == "qwen"
+        back = store.fingerprint("one")
+        blob = zlib.decompress(store.conn.execute("SELECT data FROM measurements").fetchone()[0]).decode()
+    assert "ПОДРОБНОСТИ" not in blob and "traffic" not in blob and "beh:unused" not in blob
+    assert (back.numbers, back.samples, back.tokenizer_deltas) == (fp.numbers, fp.samples, fp.tokenizer_deltas)
+    assert back.canonical_model == "qwen-q8_0" and back.collection["reasoning_share"] == 0.5 and len(back.errors) == 1
+    # Полный снимок остаётся в библиотеке, даже если исходный файл потом удалят.
+    source.unlink()
+    assert Fingerprint.load(tmp_path / "lib" / "one.json").agent == fp.agent

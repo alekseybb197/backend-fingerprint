@@ -17,28 +17,34 @@ endpoints:
     api_key_env: PROVIDER_X_KEY
     timeout_s: 180
 
+# canonical обязателен: по каноническому имени сравниваются провайдеры; сборка — суффиксом (-bf16, -q4_k_m).
+# label можно не задавать, тогда это «endpoint-модель».
 models:
   # Доверенные эталоны: свои веса в нужном формате или официальный API вендора.
   - label: qwen2.5-coder-32b@bf16
     endpoint: local-vllm
     model: Qwen/Qwen2.5-Coder-32B-Instruct
+    canonical: qwen2.5-coder-32b-instruct-bf16
     trusted: true
   - label: qwen3-32b@bf16-nothink
     endpoint: local-vllm
     model: Qwen/Qwen3-32B
-    # canonical: qwen3-32b   # каноническое имя, если по model его не узнать (например, model: default)
+    canonical: qwen3-32b-bf16
     trusted: true
 
   # Модели провайдера. reference — за какую модель её выдают; без него ищется ближайший эталон.
   - label: provider-x/qwen-coder
     endpoint: provider-x
     model: qwen-coder-32b
+    canonical: qwen2.5-coder-32b-instruct
     reference: qwen2.5-coder-32b@bf16
   - label: provider-x/qwen3
     endpoint: provider-x
     model: qwen3-32b
+    canonical: qwen3-32b
     reference: qwen3-32b@bf16-nothink
   - label: provider-x/cheap-unknown
     endpoint: provider-x
-    model: fast-coder           # что это на самом деле? scan покажет ближайший эталон
+    model: fast-coder
+    canonical: fast-coder       # что это на самом деле? отчёт покажет, на какую модель она похожа
     probe_fraction: 0.5

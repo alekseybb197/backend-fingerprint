@@ -231,7 +231,7 @@ def test_quiet_silences_only_the_status_line(suite, tmp_path, monkeypatch, capsy
 
     monkeypatch.setattr(cli, "collect", slow_collect)
     monkeypatch.setattr(progress, "PLAIN_EVERY_S", 0.01)
-    rc = cli.main(["collect", "--base-url", FAKE_BASE, "--model", "alpha", "--label", "x", "--library", str(tmp_path),
+    rc = cli.main(["collect", "--canonical", "alpha", "--base-url", FAKE_BASE, "--model", "alpha", "--label", "x", "--library", str(tmp_path),
                    *(["-q"] if quiet else [])])
     err = capsys.readouterr().err
     assert rc == 1 and "упал" in err and ("подготовка" in err) is not quiet

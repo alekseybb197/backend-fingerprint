@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator
@@ -74,6 +75,12 @@ def _preflight_thinks(result: ChatResult) -> bool:
             or choice.get("finish_reason") == "length" or not choice_text(choice).strip())
 
 
+def _thought(result: ChatResult) -> bool:
+    choice = result.choices[0] if result.choices else {}
+    details = result.usage.get("completion_tokens_details") or {}
+    return hidden_reasoning(choice) or bool(details.get("reasoning_tokens"))
+
+
 def _merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     out = dict(base)
     for k, v in extra.items():
@@ -81,12 +88,16 @@ def _merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def disable_thinking(client: ChatClient, task: dict[str, Any] | None = None) -> tuple[str, dict[str, Any] | None]:
+async def disable_thinking(client: ChatClient, task: dict[str, Any] | None = None,
+                           short: Sequence[dict[str, Any]] = ()) -> tuple[str, dict[str, Any] | None]:
     """Подбирает способ и записывает его в client.extra_body.
 
     task — параметры настоящей длинной пробы. Одного простого вопроса мало: на нём модель может
     ответить сразу, а на длинном задании рассуждать до конца max_tokens. Возвращает имя способа и
     ответ на task, если рассуждения на нём отключить не удалось.
+
+    short — короткие пробы набора. Если модель рассуждает на большинстве из них, способ не годится: их
+    max_tokens мал, и ответов почти не останется.
     """
     original = client.extra_body
     question = {"messages": [{"role": "user", "content": PREFLIGHT_PROMPT}],
@@ -100,6 +111,11 @@ async def disable_thinking(client: ChatClient, task: dict[str, Any] | None = Non
                 if patch:
                     tried.append(f"{name}: без эффекта")
                 continue
+            if short:
+                thought = [_thought(await client.chat(**t)) for t in short]
+                if sum(thought) * 2 > len(thought):
+                    tried.append(f"{name}: на вопрос ответ сразу, но на коротких пробах рассуждает в {sum(thought)} из {len(thought)}")
+                    continue
             if task is None:
                 return name, None
             result = await client.chat(**task)
@@ -109,11 +125,9 @@ async def disable_thinking(client: ChatClient, task: dict[str, Any] | None = Non
                 raise
             tried.append(f"{name}: HTTP {e.status}")
             continue
-        choice = result.choices[0] if result.choices else {}
-        details = result.usage.get("completion_tokens_details") or {}
-        if not (hidden_reasoning(choice) or details.get("reasoning_tokens")):
+        if not _thought(result):
             return name, None
-        partial = partial or (name, client.extra_body, choice)
+        partial = partial or (name, client.extra_body, result.choices[0] if result.choices else {})
     if partial:
         name, client.extra_body, choice = partial
         return name, choice

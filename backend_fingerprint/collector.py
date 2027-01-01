@@ -45,6 +45,8 @@ MIN_RECHECK_SHARE = 0.9
 # Скорость под нагрузкой и соблюдение max_tokens видны только на ответах заметной длины.
 MIN_TIMED_TOKENS = 16
 
+SHORT_TASKS = 4  # коротких проб в проверке рассуждений перед сбором
+
 
 def bind_request_context(probe_hashes: dict[str, str], extra_body: dict[str, Any],
                          mode: str = "as-is") -> tuple[dict[str, str], str]:
@@ -137,6 +139,13 @@ def _numbers_task(suite: Suite) -> dict[str, Any] | None:
             "temperature": sec.temperature, "min_timeout_s": NUMBERS_TIMEOUT_S} if sec and sec.probes else None
 
 
+def _short_tasks(suite: Suite) -> list[dict[str, Any]]:
+    """Несколько семплов набора: на них видно, не рассуждает ли модель там, где на это нет токенов."""
+    sec = suite.sampling
+    return [{"messages": suite.messages(p.prompt), "max_tokens": sec.max_tokens, "temperature": sec.temperature, "top_p": sec.top_p}
+            for p in sec.probes[:SHORT_TASKS]] if sec else []
+
+
 def _reasoning_note(choice: dict[str, Any], count: int) -> dict[str, Any]:
     """Что было в поле рассуждения. Числа в нём означают, что сервер положил туда сам ответ."""
     text = reasoning_text(choice.get("message") or {})
@@ -173,7 +182,7 @@ async def collect(
     thinking_via, thinking_tokens, numbers_thought = None, None, None
     if thinking in ("auto", "off"):
         try:
-            thinking_via, numbers_thought = await disable_thinking(client, _numbers_task(suite))
+            thinking_via, numbers_thought = await disable_thinking(client, _numbers_task(suite), _short_tasks(suite))
             thinking = "off"
         except ThinkingError as e:
             if thinking == "off":

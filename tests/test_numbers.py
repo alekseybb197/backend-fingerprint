@@ -14,6 +14,7 @@ from backend_fingerprint.client import ChatClient
 from backend_fingerprint.collector import NUMBERS_TIMEOUT_S, collect
 from backend_fingerprint.compare import compare
 from backend_fingerprint.fingerprint import Fingerprint
+from backend_fingerprint.thinking import ThinkingError
 from backend_fingerprint.probes import NumberProbe, Suite, load_suite
 from backend_fingerprint.thinking import DIALECTS
 from conftest import SMALL_SUITE, collect_sync, fake_http
@@ -267,7 +268,7 @@ def test_cli_consensus(snapshots, tmp_path, capsys):
 
 def test_cli_collects_only_chosen_sections(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "ChatClient", lambda *a, **kw: ChatClient(*a, **kw, http=fake_http(), own_http=True))
-    base = ["collect", "--base-url", "http://x/v1", "--model", "alpha", "--label", "x", "--library", str(tmp_path), "-q"]
+    base = ["collect", "--canonical", "alpha", "--base-url", "http://x/v1", "--model", "alpha", "--label", "x", "--library", str(tmp_path), "-q"]
     assert cli.main([*base, "--only", "numbers"]) == 0
     fp = Fingerprint.load(next(tmp_path.glob("*.json")))
     assert len(fp.numbers) == 18 and not fp.samples and not fp.logprobs and not fp.agent
@@ -310,6 +311,29 @@ def test_thinking_only_on_long_task_is_noticed_and_disabled():
     assert fp.collection["thinking_via"] == "enable_thinking" and len(fp.numbers) == 12
 
 
+def test_thinking_on_short_probes_switches_to_minimal():
+    """Как pvapi: на вопрос отвечает сразу, а на семплах рассуждает и не успевает ответить. Прежде такой прогон пропадал."""
+    def handler(req):
+        body = json.loads(req.content)
+        if "17 * 23" in body["messages"][-1]["content"]:
+            message, finish = {"content": "391"}, "stop"
+        elif body["max_tokens"] < 1000:
+            message, finish = {"content": "", "reasoning": "думаю"}, "length"
+        else:
+            message, finish = {"content": "\n\nответ", "reasoning": "думаю"}, "stop"
+        return httpx.Response(200, json={"choices": [{"message": message, "finish_reason": finish}],
+                                         "usage": {"completion_tokens": 5, "prompt_tokens": 9}})
+
+    async def go(thinking):
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        async with ChatClient("http://x/v1", "alpha", http=http, own_http=True) as c:
+            return await collect(c, Suite.model_validate({"name": "n", "sampling": SUITE.sampling.model_dump()}), label="t", thinking=thinking)
+    fp = asyncio.run(go("auto"))
+    assert fp.collection["thinking"] == "minimal" and sum(map(len, fp.samples.values())) == 96
+    with pytest.raises(ThinkingError, match="на коротких пробах рассуждает в 4 из 4"):
+        asyncio.run(go("off"))
+
+
 @pytest.mark.parametrize("mode", ["auto", "off"])
 @pytest.mark.parametrize("reasoning, finish, misplaced", [("думаю", "length", False), (json.dumps(LONG_ROW), "stop", True)])
 def test_numbers_skipped_when_long_task_always_thinks(mode, reasoning, finish, misplaced):
@@ -326,7 +350,7 @@ def test_numbers_skipped_when_long_task_always_thinks(mode, reasoning, finish, m
 
 def test_reasoning_instead_of_numbers_is_reported(monkeypatch):
     """Предварительная проверка ничего не заметила, но рассуждения появились в самих пробах."""
-    async def missed(_client, _task):
+    async def missed(_client, _task, short):
         return "не требуется", None
     monkeypatch.setattr("backend_fingerprint.collector.disable_thinking", missed)
     http, seen = moody(obeys=False)

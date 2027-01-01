@@ -189,6 +189,11 @@ def build(fp: Fingerprint) -> dict[str, Any]:
     }
 
 
+def of(fp: Fingerprint) -> dict[str, Any]:
+    """Сводка снимка. У замеров из базы нет данных, чтобы собрать её заново, поэтому берётся сохранённая."""
+    return fp.summary if fp.collection.get("reduced") else build(fp)
+
+
 def render(s: dict[str, Any]) -> list[str]:
     """Строки для терминала: вывод, скорость, инструменты и замечания."""
     lines = [f"итог: {s['verdict']}"]

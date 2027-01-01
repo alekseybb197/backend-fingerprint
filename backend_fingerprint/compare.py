@@ -266,7 +266,7 @@ def check_numbers(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult
 
 
 def _behavior_similarity(a: list[str], b: list[str]) -> float:
-    return min(1.0, median(1.0 if x == y else stats.cosine_texts(x, y) for x in a for y in b))
+    return min(1.0, median(1.0 if x.strip() == y.strip() else stats.cosine_texts(x, y) for x in a for y in b))
 
 
 def check_behavior(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult:

@@ -9,9 +9,9 @@ from contextlib import closing
 import numpy as np
 import pytest
 
-from backend_fingerprint import cli, numbers, reference
+from backend_fingerprint import cli, numbers, reference, stats
 from backend_fingerprint.compare import Thresholds
-from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, canonical_model
+from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, canonical_model, default_label
 from backend_fingerprint.reference import Run, assess, build, corrected, pool, report, resemblance
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path
 from test_storage import _cli_root, downgrade
@@ -213,7 +213,7 @@ def test_collect_warns_about_unlike_trusted_run(tmp_path, monkeypatch, capsys):
     assert collect(root, suite, "--trusted", "--probe-fraction", "1") == 0
     assert "не похож" not in capsys.readouterr().err
     for name, warned in (("alpha", False), ("beta", True)):
-        assert cli.main(["collect", "--root", str(root), "--model", f"local.{name}", "--canonical", "alpha", "--label", "x",
+        assert cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--model", f"local.{name}", "--canonical", "alpha", "--label", "x",
                          "--suite", str(suite), "--probe-fraction", "1", "--trusted", "-q"]) == 0
         assert ("не похож на прежние доверенные" in capsys.readouterr().err) is warned
 
@@ -272,6 +272,60 @@ def test_not_significant_is_not_indistinguishable():
     s = about([b], a)["similar"][0]
     assert not s["indistinguishable"] and s["close"] and s["beyond_repeats"] == ["behavior"]
     assert "похожа, но больше обычного разброса отличается стиль" in reference.render_run(about([b], a))
+
+
+OFF, MINIMAL = ({v: k for k, v in reference.MODE_CONTEXTS.items()}[m] for m in ("off", "minimal"))
+
+
+def in_mode(r, context):
+    r.fp.context_sha256 = context
+    r.fp.probe_hashes = {k: v + context for k, v in r.fp.probe_hashes.items()}
+    return r
+
+
+def test_other_reasoning_mode_is_named_not_counted_as_difference():
+    """Ответы в разных режимах не сравнить, и отчёт должен сказать это прямо, а не «данных мало»."""
+    home = [in_mode(run(1, n, "home", trusted=True), OFF) for n in range(2)]
+    cloud = [in_mode(run(1, n, "cloud"), MINIMAL) for n in (5, 6)]
+    cloud[1].fp.tokenizer_baseline = 38
+    cloud[1].fp.tokenizer_deltas["t0"] = 99
+    r = about([*home, cloud[0]], cloud[1])
+    text = reference.render_run(r)
+    assert r["level"] == "info" and "как в прошлых прогонах, но с эталоном не сравнивалась: режимы разные" in r["conclusion"]
+    assert "токенизатор сходится в 5 из 6 проб (кроме t0); каждый запрос длиннее на 28 токенов" in text
+    assert "снимите эталон в том же режиме: collect … --thinking minimal" in text
+    assert "режимы разные" in reference.render(report([*home, *cloud], "m"))
+    # Эталон в нужном режиме сразу делает пару сравнимой, а прежние прогоны не мешают.
+    matched = in_mode(run(1, 9, "home", trusted=True), MINIMAL)
+    r = about([*home, matched, cloud[0]], cloud[1])
+    assert r["claimed"]["verdict"] == "serving" and "across" not in r
+    warning, = reference.outliers([*home, matched])
+    assert "первый в этом режиме" in reference.describe_outlier(warning)
+    # Чужой extra_body — не режим: что именно отличается, неизвестно.
+    assert reference.across_modes(home[0].fp, in_mode(run(1, 1, "x"), "другой").fp) is None
+
+
+def test_one_tokenizer_probe_does_not_accuse_the_model():
+    """У pvapi одна проба менялась от прогона к прогону: за адресом разные узлы."""
+    for changed, verdict in ((1, "serving"), (2, "model")):
+        other = run(1, 5, "cloud")
+        for n in range(changed):
+            other.fp.tokenizer_deltas[f"t{n}"] = 99
+        pair, = report([run(1, 1, "home", trusted=True), other], "m")["providers"]
+        assert pair["verdict"] == verdict
+
+
+def test_failed_run_does_not_speak_for_the_pair():
+    bad = run(1, 5, "cloud", prompts=0)
+    bad.fp.tokenizer_deltas = {k: 99 for k in bad.fp.tokenizer_deltas}
+    pair, = report([run(1, 1, "home", trusted=True), bad, run(1, 6, "cloud")], "m")["providers"]
+    assert pair["verdict"] == "match" and pair["runs"] == 2
+
+
+def test_edge_whitespace_is_not_a_difference():
+    plain = {"s": ["Ответ модели.", "Другой ответ."]}
+    spaced = {"s": ["\n\n" + t for t in plain["s"]]}
+    assert stats.distribution_similarity(plain, spaced) == stats.distribution_similarity(plain, plain)
 
 
 def test_run_report_with_unusable_snapshots():
@@ -338,6 +392,15 @@ def test_history_keeps_builds_apart(tmp_path):
         assert [(r["model"], r["canonical"]) for r in store.runs()] == [("m-q4_k_m", "m"), ("m-q8_0", "m")]
 
 
+def test_builds_behind_one_name_are_separate_sources():
+    """Локальный сервер под именем default раздаёт то одну сборку, то другую: усреднять их вместе нельзя."""
+    runs = [run(1, 1, "home"), run(2, 2, "home")]
+    runs[0].variant, runs[1].variant = "iq3_xxs", "q4_k_m"
+    r = reference.run_report(runs, runs[1].fp.id)
+    assert r["before"]["status"] == "first" and r["claimed"]["verdict"] == "differs"
+    assert build(runs).kind == "none" and r["alias"] == "m [q4_k_m]"
+
+
 def test_link_applies_to_future_providers_unless_limited(tmp_path):
     with ObservationStore(database_path(tmp_path)) as store:
         put(store, tmp_path, snap(1, 1, name="m-35b"), "a")
@@ -385,7 +448,7 @@ def test_old_database_gets_canonical_names(tmp_path):
 def test_cli_collect_updates_reference(tmp_path, monkeypatch, capsys):
     root, suite = _cli_root(tmp_path, monkeypatch)
     for _ in range(2):
-        assert cli.main(["collect", "--root", str(root), "--model", "local.alpha", "--label", "alpha", "--suite", str(suite),
+        assert cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--model", "local.alpha", "--label", "alpha", "--suite", str(suite),
                          "--probe-fraction", "1", "--trusted", "-q"]) == 0
     lib = ["--library", str(root / "fingerprints")]
     capsys.readouterr()
@@ -398,27 +461,48 @@ def test_cli_collect_updates_reference(tmp_path, monkeypatch, capsys):
 
 
 def collect(root, suite, *extra):
-    return cli.main(["collect", "--root", str(root), "--model", "local.alpha", "--label", "alpha", "--suite", str(suite), "-q", *extra])
+    return cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--model", "local.alpha", "--label", "alpha", "--suite", str(suite), "-q", *extra])
 
 
-def test_cli_canonical_belongs_to_the_run_and_is_remembered(tmp_path, monkeypatch, capsys):
+def test_cli_canonical_belongs_to_the_run(tmp_path, monkeypatch, capsys):
     root, suite = _cli_root(tmp_path, monkeypatch)
-    assert collect(root, suite, "--canonical", "Qwen/Qwen3.8-27B-IQ3_XXS") == 0
+    for name in ("Qwen/Qwen3.8-27B-IQ3_XXS", "qwen3.8-27b-q4_k_m", "other"):  # сервер раздаёт разные модели под одним именем
+        assert collect(root, suite, "--canonical", name) == 0
     assert "каноническая модель: qwen3.8-27b\n" in capsys.readouterr().out
-    assert collect(root, suite) == 0                            # запомнено
-    assert collect(root, suite, "--canonical", "other") == 0    # сервер раздаёт уже другую модель
-    path = database_path(root / "fingerprints")
-    with ObservationStore(path) as store:
+    with ObservationStore(database_path(root / "fingerprints")) as store:
         assert [r["canonical"] for r in store.runs()] == ["qwen3.8-27b", "qwen3.8-27b", "other"]
-        assert [r["variant"] for r in store.model_runs()] == ["iq3_xxs", "iq3_xxs", ""]
+        assert [r["variant"] for r in store.model_runs()] == ["iq3_xxs", "q4_k_m", ""]
         assert {m["model"]: m["aliases"][0]["runs"] for m in store.models()} == {"other": 1, "qwen3.8-27b": 2}
-        assert store.models()[1]["reference"]["runs_count"] == 2
         assert store.link_model("alpha", "third") == {"other", "third"}
         assert [r["canonical"] for r in store.runs()] == ["qwen3.8-27b", "qwen3.8-27b", "third"]
-    # Имя хранится и в JSON, поэтому не теряется при импорте в другой журнал.
+    # Имя и сборка хранятся и в JSON, поэтому не теряются при импорте в другую базу.
     assert cli.main(["library", "import", str(root / "fingerprints"), "--library", str(tmp_path / "new")]) == 0
     with ObservationStore(database_path(tmp_path / "new")) as store:
-        assert sorted(r["canonical"] for r in store.runs()) == ["other", "qwen3.8-27b", "qwen3.8-27b"]
+        assert sorted((r["canonical"], r["variant"]) for r in store.model_runs()) == [
+            ("other", ""), ("qwen3.8-27b", "iq3_xxs"), ("qwen3.8-27b", "q4_k_m")]
+
+
+def test_cli_canonical_is_required_and_label_is_not(tmp_path, monkeypatch, capsys):
+    root, suite = _cli_root(tmp_path, monkeypatch)
+    args = ["collect", "--root", str(root), "--model", "local.alpha", "--suite", str(suite), "-q"]
+    with pytest.raises(SystemExit):
+        cli.main(args)
+    assert "--canonical" in capsys.readouterr().err and not (root / "fingerprints").exists()
+    for _ in range(2):
+        assert cli.main([*args, "--canonical", "m"]) == 0
+    files = sorted((root / "fingerprints").glob("*.json"))
+    assert len(files) == 2 and all(f.name.startswith("local-alpha-20") for f in files)
+    with ObservationStore(database_path(root / "fingerprints")) as store:
+        assert {r["label"] for r in store.runs()} == {"local-alpha"}
+        assert [tuple(r) for r in store.conn.execute("SELECT pair, model, runs FROM pairs")] == [("local-alpha", "m", 2)]
+
+
+@pytest.mark.parametrize("provider, model, label", [
+    ("airu", "qwen/qwen3.8-flash", "airu-qwen-qwen3.8-flash"),
+    ("http://127.0.0.1:8002/v1", "qwen", "127.0.0.1-8002-qwen"),
+])
+def test_default_label(provider, model, label):
+    assert default_label(provider, model) == label
 
 
 @pytest.mark.parametrize("bad", ["", "  ", "a\nb", "vendor/", "x" * 121])
@@ -448,7 +532,7 @@ def test_import_with_canonical(tmp_path):
 def test_failed_recalculation_keeps_the_run(tmp_path, monkeypatch, capsys):
     root, suite = _cli_root(tmp_path, monkeypatch)
     monkeypatch.setattr(reference, "build", lambda *a, **k: 1 / 0)
-    assert cli.main(["collect", "--root", str(root), "--model", "local.alpha", "--label", "alpha", "--suite", str(suite), "-q"]) == 0
+    assert cli.main(["collect", "--canonical", "alpha", "--root", str(root), "--model", "local.alpha", "--label", "alpha", "--suite", str(suite), "-q"]) == 0
     assert "эталон модели не пересчитан" in capsys.readouterr().err
     with ObservationStore(database_path(root / "fingerprints")) as store:
         assert store.runs()[0]["status"] == "complete"
@@ -457,9 +541,14 @@ def test_failed_recalculation_keeps_the_run(tmp_path, monkeypatch, capsys):
 def test_cli_import_trust_and_report(tmp_path, capsys):
     src, lib = tmp_path / "in", ["--library", str(tmp_path / "lib")]
     fps = [snap(1, 1, url="https://home.test/v1", name="m-iq3_xxs"), snap(2, 2, url="https://cloud.test/v1")]
-    for fp in fps:
+    for fp, name in zip(fps, ("m-iq3_xxs", "")):
+        fp.canonical_model = name
         fp.save(src / f"{fp.id}.json")
     (src / "broken.json").write_text("{}")
+    assert cli.main(["library", "import", str(src / f"{fps[1].id}.json"), *lib]) == 1
+    assert "задайте --canonical, например m" in capsys.readouterr().err  # угадывать имя нельзя
+    fps[1].canonical_model = "m"
+    fps[1].save(src / f"{fps[1].id}.json")
     assert cli.main(["library", "import", str(src), *lib]) == 1
     assert "добавлено снимков 2" in capsys.readouterr().out
     assert cli.main(["library", "import", str(src / f"{fps[0].id}.json"), *lib]) == 0

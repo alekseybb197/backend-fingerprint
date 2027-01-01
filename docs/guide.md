@@ -35,7 +35,7 @@ export PROVIDER_KEY=...
   --base-url https://api.provider.example/v1 \
   --model qwen-coder-32b \
   --api-key-env PROVIDER_KEY \
-  --label provider-x --out tmp/provider-x.json
+  --canonical qwen2.5-coder-32b-instruct --out tmp/provider-x.json
 ```
 
 Ключ передаётся только именем переменной окружения (`--api-key-env`), не значением.
@@ -77,9 +77,9 @@ export PROVIDER_KEY=...
 
 ```bash
 ./venv/bin/python -m backend_fingerprint collect --root ~/.ba \
-  --model vendor.qwen-coder-32b --label provider-x
+  --model vendor.qwen-coder-32b --canonical qwen2.5-coder-32b-instruct
 ./venv/bin/python -m backend_fingerprint collect --root ~/.ba \
-  --backend vendor --model qwen-coder-32b --label provider-x
+  --backend vendor --model qwen-coder-32b --canonical qwen2.5-coder-32b-instruct
 ```
 
 `--base-url` и конфиг бэкендов несовместимы: при явном `--base-url` используется только он.
@@ -95,14 +95,16 @@ vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --dtype bfloat16 --max-logprobs 20
 
 ./venv/bin/python -m backend_fingerprint collect \
   --base-url http://localhost:8000/v1 --model Qwen/Qwen2.5-Coder-32B-Instruct \
-  --label qwen2.5-coder-32b@bf16 --trusted
+  --canonical qwen2.5-coder-32b-instruct-bf16 --label qwen2.5-coder-32b@bf16 --trusted
 ```
 
 Ключевые моменты:
 
 - `--trusted` помечает эталон как доверенный — только такие эталоны используются в сравнении
   (недоверенный эталон даёт `inconclusive`).
-- `--label` — человекочитаемая метка; по ней адресуются последние снимки (файл, `id` или `label`
+- `--canonical` — обязательное каноническое имя модели: по нему сравниваются прогоны разных провайдеров. Сборка
+  указывается суффиксом: `-q4_k_m`, `-fp8`.
+- `--label` — метка, по умолчанию «провайдер-модель»; по ней адресуются последние снимки (файл, `id` или `label`
   в `compare`, `identify`, `library match/compare`, `fingerprint show`).
 - По умолчанию `--suite default` и полный набор проб (`--probe-fraction 1`). Для эталона
   не уменьшайте покрытие — от него зависит шумовой пол порогов.
@@ -138,7 +140,7 @@ export PROVIDER_KEY=...
 ./venv/bin/python -m backend_fingerprint collect \
   --base-url https://api.provider.example/v1 \
   --model qwen-coder-32b --api-key-env PROVIDER_KEY \
-  --label provider-x --probe-fraction 0.5 --out tmp/provider-x.json
+  --canonical qwen2.5-coder-32b-instruct --probe-fraction 0.5 --out tmp/provider-x.json
 ```
 
 `--probe-fraction 0.5` — случайное подмножество проб (не менее трёх на секцию), которое
@@ -148,17 +150,10 @@ logprobs, это не считается ошибкой: в отпечаток �
 `collection.rate_limited` попадает число отказов); `--rpm N` задаёт предел запросов в минуту,
 `--rate-limit-wait` — сколько секунд один запрос может ждать снятия 429 (по умолчанию 300).
 
-Каждый `collect` и каждый элемент `scan` дополнительно записываются в SQLite-журнал
-`<библиотека>/observations.sqlite3`. Для `collect` библиотеку можно задать через `--library`, иначе действуют
-`$BACKEND_FINGERPRINT_LIBRARY` и `<корень настроек>/fingerprints`, как и для JSON по умолчанию. Одна строка
-`runs` соответствует одному прогону и связана со справочниками `providers`, `models`, `model_aliases`; исходный
-JSON не заменяется и не перезаписывается. В базе сохраняются путь и SHA-256 файла, хеши suite/context, метка,
-запрошенное имя модели, время, покрытие, число ошибок и сводка. Статус `running` создаётся до сетевых запросов,
-затем меняется на `complete` или `failed`; сбойный прогон тоже остаётся в истории. Сжатая копия снимка
-тоже хранится в базе вместе с ответами модели; ключи API и `extra_body` в неё не попадают. Флаг `trusted_source`
-относится к снимку, а не ко всему провайдеру.
-Таблицы `pair_baselines`, `baseline_runs` и `evaluations` не заполняются. После прогона пересчитывается эталон модели:
-`model_references`, `reference_runs`, `model_evaluations` (ADR-0015).
+Каждый `collect` и каждый элемент `scan` записываются в базу `<библиотека>/observations.sqlite3`. Для `collect` библиотеку
+можно задать через `--library`, иначе действуют `$BACKEND_FINGERPRINT_LIBRARY` и `<корень настроек>/fingerprints`, как и для
+файлов. Полный снимок остаётся в JSON, в базу попадают только замеры, нужные для сравнения. Повторные прогоны
+накапливаются под парой «провайдер + модель», файлы различаются временем в имени. Устройство базы — в [db.md](db.md).
 
 Если журнал недоступен, снимок всё равно сохраняется, а о потерянной записи выводится предупреждение. Читает журнал
 команда `history`:
@@ -168,12 +163,12 @@ JSON не заменяется и не перезаписывается. В ба
 ./venv/bin/python -m backend_fingerprint history qwen3.6 --provider pvapi --drift
 ```
 
-Одной базы достаточно, чтобы передать снимки или сравнить их (ADR-0014):
+Для сравнения достаточно одной базы, файлы не нужны (ADR-0018):
 
 ```bash
-./venv/bin/python -m backend_fingerprint library pack                          # добавить снимки прежних версий
+./venv/bin/python -m backend_fingerprint library pack                          # замеры для записей самых старых версий
 ./venv/bin/python -m backend_fingerprint consensus --model qwen --library observations.sqlite3
-./venv/bin/python -m backend_fingerprint library unpack tmp/json --library observations.sqlite3
+./venv/bin/python -m backend_fingerprint library unpack tmp/json --library observations.sqlite3   # только замеры
 ```
 
 В ряду прогонов отмечаются изменения шаблона, режима рассуждений, инструментов и замечаний. `--drift` дополнительно
@@ -279,7 +274,7 @@ JSON не заменяется и не перезаписывается. В ба
 ## 5. Пакетный сбор: `scan` по `models.yaml`
 
 Для списка моделей опишите конфиг (пример — `models.example.yaml`): `defaults`, `endpoints`
-с именами переменных для ключей и `models`. Относительные пути suite считаются от каталога YAML.
+с именами переменных для ключей и `models`. У каждой модели обязательно поле `canonical`, а `label` можно не задавать. Относительные пути suite считаются от каталога YAML.
 
 ```bash
 export PROVIDER_X_KEY=... VENDOR_KEY=...
@@ -324,12 +319,13 @@ export PROVIDER_X_KEY=... VENDOR_KEY=...
 - После `collect` и `scan` выводится отчёт о сходстве: вывод одной строкой, сверка с прошлыми прогонами пары, с эталоном
   модели и ближайшие снимки в базе. Для старого прогона: `report --run ID`. С ростом базы отчёт строится дольше, около
   0,3 с на каждую пару «провайдер + модель».
+- «Режимы разные» в отчёте значит, что ответы не сравнивались: один прогон снят без рассуждений, другой с ними. Снимите эталон
+  ещё раз с `--thinking minimal`, прежние прогоны удалять не нужно.
 - `report <модель>` сравнивает провайдеров с эталоном модели. ✅ — отличий нет, ⚠️ — отличается обслуживание, ❌ —
   отличается модель, ❔ — причину не разделить или эталон ненадёжен. Вид эталона указан во второй строке.
 - `models list`, `models link <имя> <каноническое имя>`, `models rebuild` — канонические модели. Если провайдеры называют
   модель по-разному (`qwen3.6-35b` и `qwen3.6-35b-a3b`), свяжите имена: угадывать такое программа не будет.
-- `collect --canonical qwen3.8-27b-iq3_xxs` задаёт каноническое имя и сборку сразу, например когда локальный сервер отдаёт
-  модель под именем `default`. То же делают `library import --canonical` и поле `canonical` в `models.yaml`.
+- `library import` требует `--canonical`, если в снимке имени нет и пара ещё не встречалась. Файл копируется в библиотеку.
 - Предупреждение «доверенный прогон не похож на прежние» обычно означает, что сервер раздавал другую модель или сборку.
   Снимите доверие (`library trust ID --off`) или укажите верное имя при повторном сборе. Если сборка сменилась намеренно,
   снимите доверие с прежних прогонов. «Не с чем сверить» значит, что проверка не состоялась.
