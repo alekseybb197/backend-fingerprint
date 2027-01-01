@@ -312,8 +312,13 @@ class ObservationStore:
         trusted: bool,
         suite_sha256: str = "",
         created_at: str | None = None,
+        canonical: str | None = None,
     ) -> None:
-        """Добавляет новое наблюдение до сетевых запросов; никогда не перезаписывает старые runs."""
+        """Добавляет новое наблюдение до сетевых запросов; никогда не перезаписывает старые runs.
+
+        canonical относится к этому прогону и запоминается для следующих. Прежние прогоны остаются на месте:
+        локальный сервер под одним именем («default») в разное время раздаёт разные модели.
+        """
         endpoint = sanitize_url(base_url)
         db = self._db()
         try:
@@ -323,7 +328,13 @@ class ObservationStore:
                 provider_id = db.execute("SELECT id FROM providers WHERE name=?", (provider,)).fetchone()[0]
                 linked = db.execute("SELECT model_id FROM model_aliases WHERE provider_id=? AND alias=?",
                                     (provider_id, model)).fetchone()
-                if linked is not None:
+                if canonical:
+                    model_id = self._model_id(db, canonical_model(canonical)[0])
+                    db.execute("INSERT INTO model_aliases(provider_id, alias, model_id, variant, manual) VALUES (?, ?, ?, ?, 2) "
+                               "ON CONFLICT(provider_id, alias) DO UPDATE SET variant=excluded.variant, "
+                               "manual=CASE WHEN model_id=excluded.model_id THEN manual ELSE 2 END, model_id=excluded.model_id",
+                               (provider_id, model, model_id, canonical_model(canonical)[1] or canonical_model(model)[1]))
+                elif linked is not None:
                     model_id = linked[0]
                 else:
                     name, variant = canonical_model(model)
@@ -411,6 +422,15 @@ class ObservationStore:
                                  (run_id,)).fetchone()
         return row[0] if row else None
 
+    def given_name(self, run_id: str) -> str:
+        """Имя со сборкой, если из имени у провайдера их не вывести; иначе пусто. Записывается в снимок."""
+        row = self._db().execute(
+            "SELECT r.alias, m.canonical_name, a.variant FROM runs r JOIN models m ON m.id=r.model_id "
+            "JOIN model_aliases a ON a.provider_id=r.provider_id AND a.alias=r.alias WHERE r.id=?", (run_id,)).fetchone()
+        if row is None or canonical_model(row[0]) == (row[1], row[2]):
+            return ""
+        return f"{row[1]}-{row[2]}" if row[2] else row[1]
+
     def resolve_model(self, name: str) -> str | None:
         """Каноническое имя по самому имени, имени у провайдера или записи с префиксами и суффиксами."""
         rows = self._db().execute("SELECT m.canonical_name, a.alias FROM models m "
@@ -427,7 +447,7 @@ class ObservationStore:
         try:
             with db:
                 rows = [r for r in db.execute(
-                    "SELECT a.provider_id, a.alias, m.canonical_name FROM model_aliases a JOIN models m ON m.id=a.model_id "
+                    "SELECT a.provider_id, a.alias, a.model_id, m.canonical_name FROM model_aliases a JOIN models m ON m.id=a.model_id "
                     "JOIN providers p ON p.id=a.provider_id WHERE ? IS NULL OR p.name=?", (provider, provider))
                     if r["alias"].casefold() == alias.casefold()
                     or (provider is None and canonical_model(r["alias"])[0] == canonical_model(alias)[0])]
@@ -437,8 +457,9 @@ class ObservationStore:
                 for r in rows:
                     db.execute("UPDATE model_aliases SET model_id=?, manual=? WHERE provider_id=? AND alias=?",
                                (model_id, 2 if provider else 1, r["provider_id"], r["alias"]))
-                    db.execute("UPDATE runs SET model_id=? WHERE provider_id=? AND alias=?",
-                               (model_id, r["provider_id"], r["alias"]))
+                    # Прогоны того же имени, отнесённые при сборе к другой модели, не переносятся.
+                    db.execute("UPDATE runs SET model_id=? WHERE provider_id=? AND alias=? AND model_id=?",
+                               (model_id, r["provider_id"], r["alias"], r["model_id"]))
                 self._drop_unused_models(db)
         except sqlite3.Error as e:
             raise StorageError(f"не удалось связать {alias!r}: {e}") from None
@@ -460,7 +481,7 @@ class ObservationStore:
             raise StorageError(f"не удалось изменить доверие: {e}") from None
         return models
 
-    def import_file(self, path: str | Path, provider: str | None = None) -> str | None:
+    def import_file(self, path: str | Path, provider: str | None = None, canonical: str | None = None) -> str | None:
         """Добавляет снимок, снятый без журнала. Возвращает каноническое имя или None, если прогон уже записан."""
         fp = Fingerprint.load(path)
         db = self._db()
@@ -470,7 +491,8 @@ class ObservationStore:
         known = db.execute("SELECT name FROM providers WHERE base_url=? ORDER BY id", (url,)).fetchone()
         self.start_run(fp.id, provider=provider or (known[0] if known else url), base_url=url, model=fp.endpoint.model,
                        requested_model=fp.endpoint.model, label=fp.label, trusted=fp.trusted,
-                       suite_sha256=fp.suite_sha256, created_at=fp.created_at)
+                       suite_sha256=fp.suite_sha256, created_at=fp.created_at,
+                       canonical=canonical or fp.canonical_model or None)
         self.complete_run(fp.id, fp, path)
         return self.canonical_of(fp.id)
 
@@ -491,6 +513,8 @@ class ObservationStore:
                 except (StorageError, ValueError) as e:
                     log.warning("пропускаю %s: %s", row["id"], e)
                     continue
+                # Сборка из имени, заданного при сборе, точнее: имя у провайдера может её не называть.
+                item["variant"] = canonical_model(item["fp"].canonical_model)[1] or item["variant"]
                 out.append(item)
         except sqlite3.Error as e:
             raise StorageError(f"не удалось прочитать снимки: {e}") from None
@@ -532,8 +556,9 @@ class ObservationStore:
                     "SELECT p.name AS provider, a.alias, a.variant, a.manual, "
                     "count(r.id) AS runs, coalesce(sum(r.trusted_source), 0) AS trusted FROM model_aliases a "
                     "JOIN providers p ON p.id=a.provider_id LEFT JOIN runs r ON r.provider_id=a.provider_id "
-                    "AND r.alias=a.alias AND r.status='complete' WHERE a.model_id=? GROUP BY p.name, a.alias "
-                    "ORDER BY p.name, a.alias", (m["id"],))]
+                    "AND r.alias=a.alias AND r.status='complete' AND r.model_id=:model "
+                    "GROUP BY p.name, a.alias HAVING a.model_id=:model OR count(r.id) ORDER BY p.name, a.alias",
+                    {"model": m["id"]})]
                 refs = db.execute("SELECT * FROM model_references WHERE model_id=? ORDER BY id", (m["id"],)).fetchall()
                 ref = None
                 if refs:
@@ -588,6 +613,8 @@ class RunRecord:
     def __init__(self, store: ObservationStore | None, run_id: str, warn: Callable[[str], None]):
         self._store, self._run_id, self._warn = store, run_id, warn
         self.recorded = False
+        self.canonical: str | None = None
+        self.given_name = store.given_name(run_id) if store else ""
 
     def complete(self, fp: Fingerprint, file_path: str | Path) -> None:
         if self._store is None:
@@ -595,12 +622,13 @@ class RunRecord:
         try:
             self._store.complete_run(self._run_id, fp, file_path)
             self.recorded = True
+            self.canonical = self._store.canonical_of(self._run_id)
         except StorageError as e:
             self._warn(f"SQLite-журнал: отпечаток сохранён, но прогон не записан: {e}")
             return
         from backend_fingerprint import reference  # reference сам зависит от сравнения снимков
         try:
-            reference.refresh(self._store, self._store.canonical_of(self._run_id))
+            reference.refresh(self._store, self.canonical)
         except Exception as e:  # прогон уже записан, ошибка расчёта не должна его отменить
             self._warn(f"эталон модели не пересчитан: {type(e).__name__}: {e}")
 

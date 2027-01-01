@@ -35,6 +35,7 @@ class Fingerprint(BaseModel):
     schema_version: int = SCHEMA_VERSION
     id: str
     label: str  # например "qwen2.5-coder-32b-instruct@bf16"
+    canonical_model: str = ""  # заданное при сборе или связью; пусто — выводится из имени у провайдера
     trusted: bool = False  # True — эталон, снятый с доверенного источника
     created_at: str
     endpoint: EndpointInfo
@@ -161,6 +162,14 @@ def canonical_model(name: str) -> tuple[str, str]:
         build.insert(0, m[1])
         key = key[:m.start()]
     return key, "-".join(build)
+
+
+def check_canonical(name: str) -> str:
+    """Имя, заданное человеком: сборка остаётся в записи, а пустое или непечатное отвергается до сбора."""
+    name = name.strip()
+    if not name or not name.isprintable() or len(name) > 120 or not canonical_model(name)[0]:
+        raise ValueError("каноническое имя: 1–120 печатных символов, например qwen3.8-27b")
+    return name
 
 
 class Library:

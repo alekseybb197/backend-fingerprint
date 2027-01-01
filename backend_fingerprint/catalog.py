@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from backend_fingerprint.client import ChatClient
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import RELATION_TEXT, Report, Thresholds, compare, fingerprint_distance, identify
-from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
+from backend_fingerprint.fingerprint import Fingerprint, Library, check_canonical, new_fingerprint_id
 from backend_fingerprint.probes import load_suite
 from backend_fingerprint.progress import Tracker
 from backend_fingerprint.storage import database_path, record_run
@@ -50,6 +50,7 @@ class ModelSpec(BaseModel):
     label: str
     endpoint: str
     model: str
+    canonical: str | None = None  # каноническое имя; не задано — выводится из model
     trusted: bool = False
     # За какую модель провайдер выдаёт эту: id или label доверенного эталона.
     # Не задан — сравнение с ближайшим доверенным эталоном.
@@ -66,6 +67,11 @@ class ModelSpec(BaseModel):
         if not LABEL_RE.match(v) or not v.strip():
             raise ValueError("label: 1–120 печатных символов")
         return v
+
+    @field_validator("canonical")
+    @classmethod
+    def _canonical(cls, v: str | None) -> str | None:
+        return check_canonical(v) if v is not None else None
 
 
 class ScanDefaults(BaseModel):
@@ -187,9 +193,11 @@ async def scan(
                 with record_run(db_path, run_id, warn=log.warning, provider=item.spec.endpoint,
                                 base_url=cfg.endpoints[item.spec.endpoint].base_url,
                                 model=item.spec.model, requested_model=item.spec.model,
-                                label=item.spec.label, trusted=item.spec.trusted) as record:
+                                label=item.spec.label, trusted=item.spec.trusted,
+                                canonical=item.spec.canonical) as record:
                     with track(f"[{number}/{len(items)}] {item.spec.label}") if track else nullcontext() as t:
                         fp = await _collect_one(cfg, item.spec, http_factory=http_factory, run_id=run_id, track=t)
+                    fp.canonical_model = item.spec.canonical or record.given_name
                     item.path = fp.save(lib_dir / f"{fp.id}.json")
                     record.complete(fp, item.path)
             except Exception as e:  # одна модель не должна срывать весь прогон

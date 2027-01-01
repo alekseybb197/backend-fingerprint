@@ -277,6 +277,54 @@ def test_cli_collect_updates_reference(tmp_path, monkeypatch, capsys):
     assert cli.main(["report", "нет такой", *lib]) == 1
 
 
+def collect(root, suite, *extra):
+    return cli.main(["collect", "--root", str(root), "--model", "local.alpha", "--label", "alpha", "--suite", str(suite), "-q", *extra])
+
+
+def test_cli_canonical_belongs_to_the_run_and_is_remembered(tmp_path, monkeypatch, capsys):
+    root, suite = _cli_root(tmp_path, monkeypatch)
+    assert collect(root, suite, "--canonical", "Qwen/Qwen3.8-27B-IQ3_XXS") == 0
+    assert "каноническая модель: qwen3.8-27b\n" in capsys.readouterr().out
+    assert collect(root, suite) == 0                            # запомнено
+    assert collect(root, suite, "--canonical", "other") == 0    # сервер раздаёт уже другую модель
+    path = database_path(root / "fingerprints")
+    with ObservationStore(path) as store:
+        assert [r["canonical"] for r in store.runs()] == ["qwen3.8-27b", "qwen3.8-27b", "other"]
+        assert [r["variant"] for r in store.model_runs()] == ["iq3_xxs", "iq3_xxs", ""]
+        assert {m["model"]: m["aliases"][0]["runs"] for m in store.models()} == {"other": 1, "qwen3.8-27b": 2}
+        assert store.models()[1]["reference"]["runs_count"] == 2
+        assert store.link_model("alpha", "third") == {"other", "third"}
+        assert [r["canonical"] for r in store.runs()] == ["qwen3.8-27b", "qwen3.8-27b", "third"]
+    # Имя хранится и в JSON, поэтому не теряется при импорте в другой журнал.
+    assert cli.main(["library", "import", str(root / "fingerprints"), "--library", str(tmp_path / "new")]) == 0
+    with ObservationStore(database_path(tmp_path / "new")) as store:
+        assert sorted(r["canonical"] for r in store.runs()) == ["other", "qwen3.8-27b", "qwen3.8-27b"]
+
+
+@pytest.mark.parametrize("bad", ["", "  ", "a\nb", "vendor/", "x" * 121])
+def test_cli_rejects_bad_canonical_before_collecting(tmp_path, monkeypatch, bad):
+    root, suite = _cli_root(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit):
+        collect(root, suite, "--canonical", bad)
+    assert not (root / "fingerprints").exists()
+
+
+def test_explicit_canonical_keeps_general_link(tmp_path):
+    with ObservationStore(database_path(tmp_path)) as store:
+        put(store, tmp_path, snap(1, 1, name="m-35b"), "a")
+        store.link_model("m-35b", "m-35b-a3b")
+        store.start_run("again", provider="a", base_url="https://a.test/v1", model="m-35b", requested_model="m-35b",
+                        label="l", trusted=False, canonical="m-35b-a3b")
+        put(store, tmp_path, snap(1, 2, name="m-35b"), "b")
+        assert {r["canonical"] for r in store.runs()} == {"m-35b-a3b"}
+
+
+def test_import_with_canonical(tmp_path):
+    path = snap(1, 1, name="default").save(tmp_path / "a.json")
+    with ObservationStore(database_path(tmp_path / "lib")) as store:
+        assert store.import_file(path, "home", "m-q8_0") == "m"
+
+
 def test_failed_recalculation_keeps_the_run(tmp_path, monkeypatch, capsys):
     root, suite = _cli_root(tmp_path, monkeypatch)
     monkeypatch.setattr(reference, "build", lambda *a, **k: 1 / 0)

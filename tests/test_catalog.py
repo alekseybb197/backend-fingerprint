@@ -135,3 +135,10 @@ def test_suite_resolution(tmp_path):
     assert resolve_suite_path("x.yaml", tmp_path) == tmp_path / "x.yaml"
     with pytest.raises(FileNotFoundError):
         resolve_suite_path("no-such-suite")
+
+
+def test_scan_canonical_field():
+    from backend_fingerprint.catalog import ModelSpec
+    assert ModelSpec(label="a", endpoint="e", model="default", canonical="qwen3.8-27b").canonical == "qwen3.8-27b"
+    with pytest.raises(ValueError, match="каноническое имя"):
+        ModelSpec(label="a", endpoint="e", model="default", canonical=" ")

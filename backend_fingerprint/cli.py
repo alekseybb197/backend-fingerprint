@@ -22,7 +22,7 @@ from backend_fingerprint.client import APIError, ChatClient, sanitize_url
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
 from backend_fingerprint.family import describe_family, family_name, rank_families
-from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, new_fingerprint_id
+from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, check_canonical, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.progress import Display
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path, read_snapshots, record_run
@@ -118,13 +118,20 @@ def _endpoint_args(a: argparse.Namespace):
     return suite, base_url, model, api_key, extra, provider
 
 
+def _canonical_arg(raw: str) -> str:
+    try:
+        return check_canonical(raw)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 async def _collect(a: argparse.Namespace) -> int:
     suite, base_url, model, api_key, extra, provider = _endpoint_args(a)
     db_path = database_path(_library_dir(a))
     run_id = new_fingerprint_id(a.label)
     with record_run(db_path, run_id, warn=lambda text: print(f"предупреждение: {text}", file=sys.stderr),
                     provider=provider, base_url=base_url, model=model, requested_model=a.model, label=a.label,
-                    trusted=a.trusted, suite_sha256=suite.sha256()) as record:
+                    trusted=a.trusted, suite_sha256=suite.sha256(), canonical=a.canonical) as record:
         async with ChatClient(base_url, model, api_key, timeout_s=a.timeout, extra_body=extra,
                               rpm=a.rpm, rate_limit_wait_s=a.rate_limit_wait) as client:
             async with Display(enabled=not a.quiet) as display:
@@ -132,6 +139,7 @@ async def _collect(a: argparse.Namespace) -> int:
                     fp = await collect(client, suite, label=a.label, trusted=a.trusted,
                                        concurrency=a.concurrency, thinking=a.thinking,
                                        recheck=not a.no_recheck, run_id=run_id, track=track)
+        fp.canonical_model = a.canonical or record.given_name
         out = Path(a.out) if a.out else Path(_library_dir(a)) / f"{fp.id}.json"
         if out.is_dir() or (a.out and a.out.endswith(("/", os.sep))):
             out = out / f"{fp.id}.json"
@@ -140,6 +148,7 @@ async def _collect(a: argparse.Namespace) -> int:
     print(f"отпечаток: {out}")
     if record.recorded:
         print(f"журнал SQLite: {db_path}")
+        print(f"каноническая модель: {record.canonical}")
     print(f"  logprobs={fp.capabilities.get('logprobs')} tok={len(fp.tokenizer_deltas)} "
           f"lp={len(fp.logprobs)} smp={sum(map(len, fp.samples.values()))} beh={len(fp.behavior)} "
           f"latency_runs={len(fp.latency.ttft_ms)} errors={len(fp.errors)}")
@@ -445,7 +454,7 @@ def _library_import(a: argparse.Namespace) -> int:
     with ObservationStore(database_path(a.library)) as store:
         for f in files:
             try:
-                name = store.import_file(f, a.provider)
+                name = store.import_file(f, a.provider, a.canonical)
             except (OSError, ValueError) as e:
                 print(f"не добавлен {f}: {' '.join(str(e).split())[:200]}", file=sys.stderr)
                 failed += 1
@@ -591,6 +600,8 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
     endpoint_args(c, 1.0)
     c.add_argument("--label", required=True, help="метка модели")
+    c.add_argument("--canonical", type=_canonical_arg, metavar="NAME",
+                   help="каноническое имя модели, если по имени у провайдера его не узнать; запоминается для этой пары")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
     c.add_argument("--no-agent", action="store_true", help="не проверять работу с инструментами")
     c.add_argument("--no-numbers", action="store_true", help="не снимать числовую пробу")
@@ -667,7 +678,7 @@ def build_parser() -> argparse.ArgumentParser:
     lib_arg(mli)
     mln = msub.add_parser("link", help="связать имя у провайдера с канонической моделью")
     mln.add_argument("alias", help="имя у провайдера, как в models list")
-    mln.add_argument("canonical", help="каноническое имя модели")
+    mln.add_argument("canonical", type=_canonical_arg, help="каноническое имя модели")
     mln.add_argument("--provider", help="только у этого провайдера; без ключа — у всех, включая будущих")
     lib_arg(mln)
     lib_arg(msub.add_parser("rebuild", help="пересчитать эталоны всех моделей"))
@@ -708,6 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
     lib_arg(lt)
     li = lsub.add_parser("import", help="добавить в журнал снимки JSON, снятые без него")
     li.add_argument("files", nargs="+", help="файлы или каталоги")
+    li.add_argument("--canonical", type=_canonical_arg, metavar="NAME", help="каноническое имя модели для всех этих снимков")
     li.add_argument("--provider", help="имя провайдера; по умолчанию определяется по адресу")
     lib_arg(li)
     lu = lsub.add_parser("unpack", help="выгрузить снимки из SQLite-журнала в файлы JSON")
