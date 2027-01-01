@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from backend_fingerprint import __version__, consensus, history, stats, summary, template
+from backend_fingerprint import __version__, consensus, history, reference, stats, summary, template
 from backend_fingerprint.backends import (
     api_base, default_library_dir, diagnose, load_backends, route_backend,
 )
@@ -22,7 +22,7 @@ from backend_fingerprint.client import APIError, ChatClient, sanitize_url
 from backend_fingerprint.collector import collect
 from backend_fingerprint.compare import Thresholds, compare, identify, render_report
 from backend_fingerprint.family import describe_family, family_name, rank_families
-from backend_fingerprint.fingerprint import Fingerprint, Library, new_fingerprint_id
+from backend_fingerprint.fingerprint import Fingerprint, Library, canonical_model, new_fingerprint_id
 from backend_fingerprint.probes import builtin_suites, load_suite
 from backend_fingerprint.progress import Display
 from backend_fingerprint.storage import ObservationStore, StorageError, database_path, read_snapshots, record_run
@@ -380,10 +380,7 @@ def _template(a: argparse.Namespace) -> int:
 
 
 def _history(a: argparse.Namespace) -> int:
-    path = database_path(_library_dir(a))
-    if not path.is_file():
-        raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
-    with ObservationStore(path) as store:
+    with _open_store(a) as store:
         pairs = history.build(store.runs(model=a.model, provider=a.provider), drift=a.drift, limit=a.limit,
                               stored=store.snapshot)
     if a.json:
@@ -395,6 +392,69 @@ def _history(a: argparse.Namespace) -> int:
     else:
         print(history.render_overview(pairs))
     return 0
+
+
+def _open_store(a: argparse.Namespace, *, write: bool = False) -> ObservationStore:
+    """Журнал библиотеки. Если --library указывает на файл базы, при чтении он не меняется."""
+    path = database_path(a.library)
+    if not path.is_file():
+        raise CLIError(f"журнала нет: {path}; он появится после первого collect или scan")
+    return ObservationStore(path, copy=Path(a.library).is_file() and not write)
+
+
+def _report(a: argparse.Namespace) -> int:
+    with _open_store(a) as store:
+        name = store.resolve_model(a.model)
+        if name is None:
+            raise CLIError(f"модели {a.model!r} в журнале нет; список — команда models list")
+        runs = reference.load(store)
+    if not any(r.canonical == name for r in runs):
+        raise CLIError(f"готовых снимков модели {name} в журнале нет")
+    result = reference.report(runs, name, _thresholds(a.thresholds))
+    print(json.dumps(result, ensure_ascii=False, indent=2) if a.json else reference.render(result, a.top))
+    return 0
+
+
+def _models(a: argparse.Namespace) -> int:
+    with _open_store(a, write=a.mcmd != "list") as store:
+        if a.mcmd == "list":
+            rows = store.models()
+            print(json.dumps(rows, ensure_ascii=False, indent=2) if a.json else reference.render_models(rows))
+            return 0
+        if a.mcmd == "link":
+            changed = store.link_model(a.alias, canonical_model(a.canonical)[0], a.provider)
+        else:
+            changed = {m["model"] for m in store.models()}
+        return _refreshed(store, changed)
+
+
+def _refreshed(store: ObservationStore, models: set[str]) -> int:
+    done = sorted(m for m in models if reference.refresh(store, m))
+    print(f"эталоны пересчитаны: {', '.join(done)}" if done else "эталоны не изменились")
+    return 0
+
+
+def _library_trust(a: argparse.Namespace) -> int:
+    with _open_store(a, write=True) as store:
+        return _refreshed(store, store.set_trust(a.runs, not a.off, a.note))
+
+
+def _library_import(a: argparse.Namespace) -> int:
+    files = [f for p in map(Path, a.files) for f in (sorted(p.glob("*.json")) if p.is_dir() else [p])]
+    models, failed, known = [], 0, 0
+    with ObservationStore(database_path(a.library)) as store:
+        for f in files:
+            try:
+                name = store.import_file(f, a.provider)
+            except (OSError, ValueError) as e:
+                print(f"не добавлен {f}: {' '.join(str(e).split())[:200]}", file=sys.stderr)
+                failed += 1
+                continue
+            models += [name] if name else []
+            known += name is None
+        print(f"добавлено снимков {len(models)}, уже были в журнале {known}")
+        _refreshed(store, set(models))
+    return 1 if failed else 0
 
 
 def _consensus(a: argparse.Namespace) -> int:
@@ -593,6 +653,25 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--json", action="store_true")
     lib_arg(h)
 
+    rp = sub.add_parser("report", help="выводы по модели: провайдеры против эталона и похожие на неё модели")
+    rp.add_argument("model", help="каноническое имя или имя у провайдера")
+    rp.add_argument("--top", type=int, default=5, help="сколько ближайших чужих моделей показать")
+    rp.add_argument("--thresholds", help="YAML с порогами")
+    rp.add_argument("--json", action="store_true")
+    lib_arg(rp)
+
+    md = sub.add_parser("models", help="канонические модели и их эталоны")
+    msub = md.add_subparsers(dest="mcmd", required=True)
+    mli = msub.add_parser("list", help="модели, имена у провайдеров и состояние эталонов")
+    mli.add_argument("--json", action="store_true")
+    lib_arg(mli)
+    mln = msub.add_parser("link", help="связать имя у провайдера с канонической моделью")
+    mln.add_argument("alias", help="имя у провайдера, как в models list")
+    mln.add_argument("canonical", help="каноническое имя модели")
+    mln.add_argument("--provider", help="только у этого провайдера; без ключа — у всех, включая будущих")
+    lib_arg(mln)
+    lib_arg(msub.add_parser("rebuild", help="пересчитать эталоны всех моделей"))
+
     i = sub.add_parser("identify", help="найти ближайшие отпечатки в библиотеке (= library match)")
     i.add_argument("candidate")
     i.add_argument("--top", type=int, default=5)
@@ -622,6 +701,15 @@ def build_parser() -> argparse.ArgumentParser:
     lib_arg(ll)
     lp = lsub.add_parser("pack", help="добавить в SQLite-журнал снимки, записанные старыми версиями")
     lib_arg(lp)
+    lt = lsub.add_parser("trust", help="пометить прогоны журнала доверенными и пересчитать эталон")
+    lt.add_argument("runs", nargs="+", help="id прогонов")
+    lt.add_argument("--off", action="store_true", help="снять пометку")
+    lt.add_argument("--note", help="откуда доверие, например «веса с Hugging Face, IQ3»")
+    lib_arg(lt)
+    li = lsub.add_parser("import", help="добавить в журнал снимки JSON, снятые без него")
+    li.add_argument("files", nargs="+", help="файлы или каталоги")
+    li.add_argument("--provider", help="имя провайдера; по умолчанию определяется по адресу")
+    lib_arg(li)
     lu = lsub.add_parser("unpack", help="выгрузить снимки из SQLite-журнала в файлы JSON")
     lu.add_argument("directory", help="каталог для файлов; существующие не перезаписываются")
     lib_arg(lu)
@@ -680,6 +768,10 @@ def main(argv: list[str] | None = None) -> int:
             return _family(a)
         if a.cmd == "consensus":
             return _consensus(a)
+        if a.cmd == "report":
+            return _report(a)
+        if a.cmd == "models":
+            return _models(a)
         if a.cmd == "history":
             return _history(a)
         if a.cmd == "template":
@@ -695,6 +787,10 @@ def main(argv: list[str] | None = None) -> int:
                 return _library_list(a)
             if a.lcmd == "pack":
                 return _library_pack(a)
+            if a.lcmd == "trust":
+                return _library_trust(a)
+            if a.lcmd == "import":
+                return _library_import(a)
             if a.lcmd == "unpack":
                 return _library_unpack(a)
             if a.lcmd == "match":

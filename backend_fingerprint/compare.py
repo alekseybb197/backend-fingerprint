@@ -251,7 +251,7 @@ def check_numbers(c: Fingerprint, r: Fingerprint, th: Thresholds) -> CheckResult
     for fp, who in ((c, "кандидата"), (r, "эталона")):
         if fp.samples and integrity.inspect(fp.samples)["damaged"]:
             return CheckResult(name="numbers", status="skip", detail=f"ответы {who} испорчены, числам верить нельзя")
-    res = numbers.compare({i: c.numbers[i] for i in ids}, {i: r.numbers[i] for i in ids})
+    res = numbers.compare({i: c.number_answer(i) for i in ids}, {i: r.number_answer(i) for i in ids})
     metrics = {k: _r(v, 5) for k, v in res.items()}
     if res["p_value"] < th.numbers_alpha:
         return CheckResult(name="numbers", status="warn", metrics=metrics,

@@ -225,6 +225,19 @@ backend-fingerprint library compare provider-x/qwen-coder qwen2.5-coder-32b@bf16
 остальных метрик. Нужно не меньше трёх снимков с числовой пробой, снятых в одном режиме. Согласие не доказывает
 подлинности (ADR-0013).
 
+### 3f. Выводы по модели
+
+```bash
+./venv/bin/python -m backend_fingerprint library import tmp/old-json          # снимки, снятые до появления журнала
+./venv/bin/python -m backend_fingerprint library trust RUN_ID --note "веса с Hugging Face, IQ3"
+./venv/bin/python -m backend_fingerprint report qwen3.8-flash-next
+./venv/bin/python -m backend_fingerprint models list
+```
+
+Прогоны одной модели у разных провайдеров собираются под каноническим именем, по ним считается эталон. `report`
+показывает, чем провайдер отличается от него, моделью или обслуживанием, и какие другие имена от модели не отличить.
+Без доверенных прогонов эталоном служит согласие не менее чем трёх провайдеров (ADR-0015).
+
 ### 4. Стабильность и дополнительная диагностика
 
 ```bash
