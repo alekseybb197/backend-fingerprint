@@ -232,6 +232,80 @@ def test_report_shows_problem_common_to_provider():
     assert pair["verdict"] == "serving" and (problem["other_models"], problem["other_models_checked"]) == (1, 1)
 
 
+# --- отчёт о прогоне ---------------------------------------------------------
+
+def about(runs, current):
+    return reference.run_report([*runs, current], current.fp.id)
+
+
+def test_run_report_first_same_and_changed():
+    first = about([], run(1, 1, "a"))
+    assert (first["level"], first["before"]["status"], first["claimed"]) == ("info", "first", None)
+    same = about([run(1, 1, "a")], run(1, 2, "a"))
+    assert (same["level"], same["before"]["status"]) == ("ok", "same") and same["claimed"] is None
+    changed = about([run(1, 1, "a"), run(1, 2, "a")], run(2, 3, "a"))
+    assert changed["level"] == "warn" and "могли смениться" in changed["conclusion"]
+
+
+def test_run_report_provider_does_not_confirm_itself():
+    """Подмена, которая повторяется из прогона в прогон, всё равно видна по другим провайдерам."""
+    others = [run(1, n, f"p{n}") for n in range(3)]
+    r = about([*others, run(2, 5, "fake"), run(2, 6, "fake")], run(2, 7, "fake"))
+    assert r["before"]["status"] == "same" and r["claimed"]["kind"] == "consensus" and r["claimed"]["verdict"] == "model"
+    assert {s["provider"] for s in r["claimed"]["sources"]} == {"p0", "p1", "p2"}
+
+
+def test_run_report_finds_model_behind_other_name():
+    data = [run(1, 1, "home", trusted=True), run(2, 2, "home", trusted=True, canonical="cheap")]
+    for _, fp in ((r, r.fp) for r in data):
+        fp.samples = {}
+    r = about(data, run(2, 3, "prov"))
+    assert r["level"] == "warn" and "cheap" in r["conclusion"] and "от заявленной модели отличается" in r["conclusion"]
+    assert r["similar"][0]["canonical"] == "cheap" and "ближайшие в базе" in reference.render_run(r)
+
+
+def test_not_significant_is_not_indistinguishable():
+    a, b = run(1, 1, "a"), run(1, 2, "b", canonical="n")
+    for r, text in ((a, "короткий ответ"), (b, "совсем другое поведение модели")):
+        r.fp.behavior = {"b": [text]}
+        r.fp.probe_hashes["beh:b"] = "h"
+    s = about([b], a)["similar"][0]
+    assert not s["indistinguishable"] and s["close"] and s["beyond_repeats"] == ["behavior"]
+    assert "похожа, но больше обычного разброса отличается стиль" in reference.render_run(about([b], a))
+
+
+def test_run_report_with_unusable_snapshots():
+    bad = run(1, 1, "a", prompts=3)
+    r = about([run(1, 2, "b")], bad)
+    assert r["level"] == "warn" and "снимок ненадёжен" in r["conclusion"]
+    assert about([bad], run(1, 3, "a"))["before"]["runs"] == 0
+
+
+def test_cli_collect_prints_report_and_report_run(tmp_path, monkeypatch, capsys):
+    root, suite = _cli_root(tmp_path, monkeypatch)
+    assert collect(root, suite, "--probe-fraction", "1") == 0
+    assert "первый снимок этой модели" in capsys.readouterr().out
+    assert collect(root, suite, "--probe-fraction", "1") == 0
+    assert "прошлые прогоны этой пары (1): не отличаются" in capsys.readouterr().out
+    assert collect(root, suite, "--probe-fraction", "1", "--no-report") == 0
+    assert "сходство с накопленными" not in capsys.readouterr().out
+    lib = ["--library", str(root / "fingerprints")]
+    with ObservationStore(database_path(root / "fingerprints")) as store:
+        run_id = store.runs()[0]["id"]
+    assert cli.main(["report", "--run", run_id, "--json", *lib]) == 0
+    assert json.loads(capsys.readouterr().out)["before"] | {} == json.loads(json.dumps(
+        {"runs": 2, "status": "same", "model": [], "serving": [], "same": ["logprobs", "mmd"]}))
+    assert cli.main(["report", *lib]) == cli.main(["report", "alpha", "--run", run_id, *lib]) == 1
+    assert cli.main(["report", "--run", "нет", *lib]) == 1
+
+
+def test_broken_report_does_not_break_collecting(tmp_path, monkeypatch, capsys):
+    root, suite = _cli_root(tmp_path, monkeypatch)
+    monkeypatch.setattr(reference, "run_report", lambda *a, **k: 1 / 0)
+    assert collect(root, suite) == 0
+    assert "отчёт о сходстве не построен: ZeroDivisionError" in capsys.readouterr().err
+
+
 # --- журнал ------------------------------------------------------------------
 
 def put(store, tmp_path, fp, provider, trusted=False):

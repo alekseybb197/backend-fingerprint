@@ -142,3 +142,20 @@ def test_scan_canonical_field():
     assert ModelSpec(label="a", endpoint="e", model="default", canonical="qwen3.8-27b").canonical == "qwen3.8-27b"
     with pytest.raises(ValueError, match="каноническое имя"):
         ModelSpec(label="a", endpoint="e", model="default", canonical=" ")
+
+
+def test_scan_reports_similarity_to_everything(scan_env):
+    from backend_fingerprint.catalog import render_scan, scan_summary
+    tmp_path, path = scan_env
+    items, _ = run_scan(load_scan_config(path), tmp_path / "lib")
+    by = {i.spec.label: i for i in items}
+    assert by["broken/x"].similarity is None
+    # Снимки одного сканирования видят друг друга независимо от порядка.
+    assert by["beta@bf16"].similarity["similar"] and by["prov/mystery"].similarity["claimed"]["verdict"] == "match"
+    row = next(r for r in scan_summary(items)["items"] if r["label"] == "prov/mystery")
+    assert json.loads(json.dumps(row))["similarity"]["level"] == "ok"
+    assert "beta у prov: совпадает с эталоном" in render_scan(items)
+    items, _ = run_scan(load_scan_config(path), tmp_path / "lib", only=["prov/mystery"])
+    assert items[0].similarity["before"]["status"] == "same"
+    items, _ = run_scan(load_scan_config(path), tmp_path / "lib", only=["prov/mystery"], run_compare=False)
+    assert items[0].similarity is None

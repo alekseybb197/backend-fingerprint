@@ -9,9 +9,11 @@ import hashlib
 import math
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import cached_property
 from itertools import combinations
 from statistics import median
-from typing import TYPE_CHECKING, Any, Iterable
+from pathlib import Path
+from typing import Any, Callable, Iterable
 
 import numpy as np
 
@@ -20,14 +22,15 @@ from backend_fingerprint.compare import Thresholds, _common, compare, fingerprin
 from backend_fingerprint.consensus import _cliques
 from backend_fingerprint.family import SERVER_DEPENDENT
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, LatencyStats
-
-if TYPE_CHECKING:
-    from backend_fingerprint.storage import ObservationStore
+from backend_fingerprint.storage import ObservationStore, StorageError
 
 METHOD = 1             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
 MIN_PROVIDERS = 3      # меньшее число провайдеров большинства не образует
 MAX_RUNS = 5           # последних ответов источника на одну пробу: старые описывают прежнее состояние провайдера
 MAX_TEXTS, MAX_REPEATS = 48, 6  # семплов и повторов logprobs на пробу от одного источника
+# Наибольшие различия, ещё похожие на повтор той же модели, с запасом: у повторов наблюдались стиль 0,04, вероятности 0,09,
+# тексты 0,017. Незначимый тест сам по себе значит лишь, что данных мало.
+REPEAT_LIMITS = {"tokenizer": 0.0, "logprobs": 0.15, "samples": 0.025, "behavior": 0.1, "numbers": 0.01}
 FAVOURITES = 20        # сколько любимых чисел показывать в параметрах
 
 KIND_TEXT = {
@@ -65,6 +68,11 @@ class Run:
     @property
     def source(self) -> tuple[str, str]:
         return self.provider, self.alias
+
+    @cached_property
+    def unusable(self) -> str | None:
+        """Почему прогон не годится для эталона; поиск порчи небыстрый, поэтому результат запоминается."""
+        return _unusable(self.fp)
 
 
 class Pooled(Fingerprint):
@@ -252,7 +260,7 @@ def build(runs: list[Run], th: Thresholds | None = None) -> Reference:
     """Эталон одной канонической модели."""
     th = th or Thresholds()
     name = runs[0].canonical
-    excluded = {r.fp.id: why for r in runs if (why := _unusable(r.fp))}
+    excluded = {r.fp.id: why for r in runs if (why := r.unusable)}
     usable = [r for r in runs if r.fp.id not in excluded]
     trusted = [r for r in usable if r.trusted]
     chosen = trusted or usable
@@ -318,7 +326,7 @@ def outliers(runs: list[Run], th: Thresholds | None = None) -> list[dict[str, An
     for r in trusted:
         item = {"run": r.fp.id, "provider": r.provider, "alias": r.alias, "variant": r.variant, "signals": [],
                 "compared_with": len(accepted), "builds": sorted({a.variant for a in accepted})}
-        if why := _unusable(r.fp):
+        if why := r.unusable:
             out.append(item | {"status": "unusable", "reason": why})
             continue
         if accepted:
@@ -448,8 +456,12 @@ def resemblance(ref: Reference, runs: list[Run], th: Thresholds | None = None) -
     if len(ids) >= Thresholds().numbers_min_prompts:
         comps["numbers"] = numbers.compare({i: other.number_answer(i) for i in ids},
                                            {i: base.number_answer(i) for i in ids})["separation"]
+    beyond = [k for k, v in comps.items() if v > REPEAT_LIMITS[k]]
+    agree = relation(e) == "agree"
     return {"provider": runs[0].provider, "alias": runs[0].alias, "canonical": runs[0].canonical,
-            "indistinguishable": relation(e) == "agree", "same_signals": e["same"], "different_signals": e["model"],
+            # indistinguishable — все различия не больше обычных для повтора; close — тесты разницы не нашли, но она есть.
+            "indistinguishable": agree and not beyond, "close": agree and bool(beyond), "beyond_repeats": beyond,
+            "same_signals": e["same"], "different_signals": e["model"],
             "distance": round(dist[0], 4) if dist else None, "components": {k: round(v, 4) for k, v in comps.items()}}
 
 
@@ -493,6 +505,100 @@ def trust_warnings(store: ObservationStore, canonical: str | None, run_ids: Iter
             for o in outliers(runs) if wanted is None or o["run"] in wanted]
 
 
+def _rank(s: dict[str, Any]) -> tuple[Any, ...]:
+    """Сначала неотличимые, затем похожие, затем по расстоянию; снимки из одних чисел — после них, по разделению."""
+    return (not s["indistinguishable"], not s["close"], s["distance"] is None,
+            s["distance"] if s["distance"] is not None else s["components"].get("numbers", 1.0), s["alias"], s["provider"])
+
+
+def run_report(runs: list[Run], run_id: str, th: Thresholds | None = None) -> dict[str, Any]:
+    """Один прогон против всего накопленного: прошлые прогоны пары, эталон заявленной модели и остальные модели."""
+    th = th or Thresholds()
+    current = next(r for r in runs if r.fp.id == run_id)
+    past = [r for r in runs if r.fp.id != run_id and not r.unusable]
+    out: dict[str, Any] = {"run": run_id, "model": current.canonical, "provider": current.provider, "alias": current.alias,
+                           "variant": current.variant, "unusable": current.unusable}
+
+    same_pair = [r for r in past if (r.source, r.canonical) == (current.source, current.canonical)]
+    before: dict[str, Any] = {"runs": len(same_pair), "status": "first", "model": [], "serving": [], "same": []}
+    if same_pair:
+        base = pool([[r.fp for r in same_pair]], current.canonical, like=current.fp)
+        e = evidence(pool([[current.fp]], current.canonical, like=base), base, th)
+        e.pop("details")
+        before |= e | {"status": {"differ": "changed", "agree": "same", "unknown": "unknown"}[relation(e)]}
+    out["before"] = before
+
+    # Свои же недоверенные прогоны в эталон не берутся: иначе провайдер подтверждал бы сам себя.
+    rivals = [r for r in past if r.canonical == current.canonical and (r.trusted or r.source != current.source)]
+    out["claimed"] = None
+    if rivals:
+        ref = build(rivals, th)
+        check = assess(ref, [current], th)
+        out["claimed"] = {"kind": ref.kind, "verdict": check["verdict"], "evidence": check["evidence"], "runs": len(ref.runs),
+                          "sources": [{"provider": p, "alias": a} for p, a in ref.sources],
+                          "builds": sorted({r.variant for r in ref.runs})}
+
+    me = Reference(current.canonical, "provisional", [current.source], [current], pool([[current.fp]], current.canonical))
+    grouped: dict[tuple[str, str, str], list[Run]] = {}
+    for r in past:
+        if (r.source, r.canonical) != (current.source, current.canonical):
+            grouped.setdefault((*r.source, r.canonical), []).append(r)
+    similar = []
+    for rows in grouped.values():
+        if s := resemblance(me, rows, th):
+            similar.append(s | {"same_model": s["canonical"] == current.canonical, "runs": len(rows),
+                                "trusted": any(r.trusted for r in rows)})
+    out["similar"] = sorted(similar, key=_rank)
+    out["not_comparable"] = len(grouped) - len(similar)
+    out["level"], out["conclusion"] = _conclude(out)
+    return out
+
+
+def run_reports(path: str | Path, run_ids: list[str], th: Thresholds | None = None, *,
+                warn: Callable[[str], None]) -> dict[str, dict[str, Any]]:
+    """Отчёты о только что записанных прогонах. Прогоны уже сохранены, поэтому ошибка здесь — лишь предупреждение."""
+    if not run_ids:
+        return {}
+    try:
+        with ObservationStore(path, warn=warn) as store:
+            runs = load(store)
+        known = {r.fp.id for r in runs}
+        return {i: run_report(runs, i, th) for i in run_ids if i in known}
+    except Exception as e:
+        warn(f"отчёт о сходстве не построен: {e if isinstance(e, StorageError) else f'{type(e).__name__}: {e}'}")
+        return {}
+
+
+def _conclude(r: dict[str, Any]) -> tuple[str, str]:
+    """Один вывод по прогону. Уровни: ok, info — данных мало, warn — стоит проверить."""
+    if r["unusable"]:
+        return "warn", f"снимок ненадёжен ({r['unusable']}), сходство ниже только для сведения"
+    twins = ", ".join(dict.fromkeys(s["canonical"] for s in r["similar"] if s["indistinguishable"] and not s["same_model"]))
+    verdict = r["claimed"]["verdict"] if r["claimed"] else None
+    if twins and verdict in ("model", "unclear", "differs"):
+        return "warn", f"от заявленной модели отличается, а от {twins} не отличить: возможно, отвечает другая модель"
+    if twins and verdict in ("match", "serving"):
+        return "info", f"не отличить ни от заявленной модели, ни от {twins}: нужны ещё прогоны"
+    if twins:
+        return "warn", f"не отличить от {twins}, а заявленную модель сверить не с чем"
+    close = next((s["canonical"] for s in r["similar"] if s["close"] and not s["same_model"]), None)
+    if close and verdict in ("model", "unclear", "differs"):
+        return "warn", f"от заявленной модели отличается и больше похожа на {close}"
+    if r["before"]["status"] == "changed":
+        return "warn", "отвечает иначе, чем в прошлых прогонах этой пары: модель или её сборка могли смениться"
+    if verdict in ("model", "unclear", "differs", "serving"):
+        return "warn", VERDICT_TEXT[verdict]
+    if verdict == "match":
+        return "ok", "совпадает с эталоном заявленной модели" if r["claimed"]["kind"] != "provisional" else \
+            "совпадает с этой моделью у других провайдеров; эталон пока предварительный"
+    if r["before"]["status"] == "same":
+        return "ok", "отвечает так же, как в прошлых прогонах; у других провайдеров эту модель сверить не с чем"
+    hint = f"; похожа на {close}" if close else ""
+    if r["before"]["runs"] or r["claimed"]:
+        return "info", f"прежние прогоны этой модели сняты иначе, общих проб мало, сверить её не с чем{hint}"
+    return "info", f"первый снимок этой модели, сверить её не с чем{hint}"
+
+
 def report(runs: list[Run], canonical: str, th: Thresholds | None = None) -> dict[str, Any]:
     """Выводы по модели: её провайдеры против эталона и похожие на неё модели под другими именами."""
     own = [r for r in runs if r.canonical == canonical]
@@ -512,7 +618,7 @@ def report(runs: list[Run], canonical: str, th: Thresholds | None = None) -> dic
             problem["other_models"] = sum(problem["code"] in c for c in elsewhere)
             problem["other_models_checked"] = len(elsewhere)
     similar = [x for v in others.values() if (x := resemblance(ref, v, th))]
-    similar.sort(key=lambda x: (not x["indistinguishable"], x["distance"] is None, x["distance"] or 0, x["alias"]))
+    similar.sort(key=_rank)
     return {"model": canonical, "reference": {
         "kind": ref.kind, "text": KIND_TEXT[ref.kind], "trusted": ref.kind == "trusted",
         "sources": [{"provider": p, "alias": a, "variant": next(r.variant for r in ref.runs if r.source == (p, a))}
@@ -529,6 +635,20 @@ ICONS = {"match": "✅", "serving": "⚠️", "model": "❌", "unclear": "❔", 
 
 def _names(codes: list[str]) -> str:
     return ", ".join(SIGNALS.get(c, c) for c in codes)
+
+
+def _difference(s: dict[str, Any]) -> str:
+    if s["indistinguishable"]:
+        return f"не отличить ({_names(s['same_signals'])})"
+    if s["close"]:
+        return f"похожа, но больше обычного разброса отличается {_names(s['beyond_repeats'])}"
+    return f"отличается {_names(s['different_signals'])}"
+
+
+def _closeness(s: dict[str, Any]) -> str:
+    if s["distance"] is not None:
+        return f"расстояние {s['distance']:.3f}"
+    return f"разделение по числам {s['components']['numbers']:.3f}" if "numbers" in s["components"] else "расстояние —"
 
 
 def render(r: dict[str, Any], top: int = 5) -> str:
@@ -576,11 +696,45 @@ def render(r: dict[str, Any], top: int = 5) -> str:
         lines += [f"  {s['provider']} / {s['alias']}: сходится {_names(s['same_signals'])}" for s in twins]
     if rest:
         lines.append("ближайшие из остальных моделей:")
-        lines += [f"  {s['provider']} / {s['alias']}: расстояние {s['distance'] if s['distance'] is not None else '—'}, "
-                  f"различаются {_names(s['different_signals'])}" for s in rest[:top]]
+        lines += [f"  {s['provider']} / {s['alias']}: {_closeness(s)}, "
+                  + _difference(s) for s in rest[:top]]
     if r["not_comparable"] and ref["sources"]:
         lines.append(f"не с чем сравнить (другие условия или нет общих проб): {r['not_comparable']}")
     return "\n".join(lines).rstrip()
+
+
+def render_run(r: dict[str, Any], top: int = 3) -> str:
+    """Короткий отчёт о прогоне: вывод, затем его основания."""
+    icon = {"ok": "✅", "info": "❔", "warn": "❗"}[r["level"]]
+    lines = [f"{icon} {r['model']} у {r['provider']}: {r['conclusion']}"]
+    b = r["before"]
+    if b["status"] == "first":
+        lines.append("  прошлые прогоны этой пары: нет")
+    else:
+        what = {"same": "не отличаются, сходится " + _names(b["same"]), "changed": "отличается " + _names(b["model"]),
+                "unknown": "сверить нечего, общих проб мало"}[b["status"]]
+        lines.append(f"  прошлые прогоны этой пары ({b['runs']}): {what}"
+                     + (f"; изменилось обслуживание: {_names(b['serving'])}" if b["serving"] else ""))
+    if c := r["claimed"]:
+        kind = {"trusted": "доверенный", "consensus": "консенсус", "provisional": "предварительный", "none": "нет"}[c["kind"]]
+        e = c["evidence"]
+        facts = [f"{title} {_names(e[key])}" for key, title in (("model", "отличается"), ("serving", "иное обслуживание:"),
+                                                                ("same", "сходится")) if e[key]]
+        lines.append(f"  эталон модели ({kind}, прогонов {c['runs']}): " + ("; ".join(facts) or VERDICT_TEXT[c["verdict"]]))
+        if e["model"] and any(c["builds"]) and r["variant"] not in c["builds"]:
+            lines.append(f"    эталон снят со сборки {', '.join(filter(None, c['builds']))}: отличие может объясняться ею")
+    else:
+        lines.append("  эталон модели: других прогонов нет")
+    if r["similar"]:
+        lines.append("  ближайшие в базе:")
+        for n, s in enumerate(r["similar"][:top], 1):
+            notes = [t for t, on in (("та же модель", s["same_model"]), ("доверенный", s["trusted"])) if on]
+            note = f" [{', '.join(notes)}]" if notes else ""
+            lines.append(f"    {n}. {s['provider']} / {s['alias']}{note}: "
+                         f"{_closeness(s)}, {_difference(s)}")
+    elif r["not_comparable"]:
+        lines.append("  ближайшие в базе: нет снимков с общими пробами")
+    return "\n".join(lines)
 
 
 def render_models(rows: list[dict[str, Any]]) -> str:

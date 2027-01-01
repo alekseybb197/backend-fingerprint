@@ -29,6 +29,7 @@ from backend_fingerprint.compare import RELATION_TEXT, Report, Thresholds, compa
 from backend_fingerprint.fingerprint import Fingerprint, Library, check_canonical, new_fingerprint_id
 from backend_fingerprint.probes import load_suite
 from backend_fingerprint.progress import Tracker
+from backend_fingerprint.reference import render_run, run_reports
 from backend_fingerprint.storage import database_path, record_run
 from backend_fingerprint.thinking import ThinkingMode
 
@@ -120,6 +121,9 @@ class ScanItem:
     nearest: list[dict[str, Any]] = field(default_factory=list)
     report: Report | None = None
     reference_note: str | None = None
+    recorded: bool = False
+    top: int = 3
+    similarity: dict[str, Any] | None = None  # отчёт о прогоне против всего журнала
 
 
 HttpFactory = Callable[[], httpx.AsyncClient]
@@ -175,7 +179,7 @@ async def scan(
             raise ValueError(f"неизвестные label в --only: {unknown}")
         specs = [m for m in specs if m.label in set(only)]
 
-    items = [ScanItem(spec=s) for s in specs]
+    items = [ScanItem(spec=s, top=max(top, 1)) for s in specs]
     existing = {fp.label for fp in library.items.values()}
     if parallel > 1 and len(specs) > 1:
         log.warning("Параллельный scan: замеры латентности могут влиять друг на друга")
@@ -200,6 +204,7 @@ async def scan(
                     fp.canonical_model = item.spec.canonical or record.given_name
                     item.path = fp.save(lib_dir / f"{fp.id}.json")
                     record.complete(fp, item.path)
+                    item.recorded = record.recorded
             except Exception as e:  # одна модель не должна срывать весь прогон
                 item.error = f"{type(e).__name__}: {e}"
                 say(f"✗ {item.spec.label}: {item.error}")
@@ -223,6 +228,13 @@ async def scan(
             item.reference_note = note
             if ref is not None:
                 item.report = compare(fp, ref, th, rng=np.random.default_rng(secrets.randbits(64)))
+    if run_compare:
+        ids = [i.fingerprint.id for i in items if i.fingerprint and i.recorded]
+        if ids:
+            say("сравниваю с накопленными данными")
+        reports = run_reports(db_path, ids, th, warn=log.warning)
+        for item in items:
+            item.similarity = reports.get(item.fingerprint.id) if item.fingerprint else None
     return items, library
 
 
@@ -310,6 +322,8 @@ def scan_summary(items: list[ScanItem]) -> dict[str, Any]:
             row.update({"fingerprint_id": fp.id, "path": str(it.path), "collection_errors": len(fp.errors),
                         "notices": fp.notices, "logprobs": fp.capabilities.get("logprobs", False),
                         "nearest": it.nearest})
+        if it.similarity:
+            row["similarity"] = it.similarity
         if it.reference_note:
             row["reference_note"] = it.reference_note
         if it.report:
@@ -339,7 +353,9 @@ def render_scan(items: list[ScanItem]) -> str:
         lines.append(f"    снимок: {fp.id}  logprobs={fp.capabilities.get('logprobs')}  ошибок={len(fp.errors)}")
         for n in fp.notices:
             lines.append(f"    · {n}")
-        if it.nearest:
+        if it.similarity:  # в нём есть и ближайшие
+            lines += [f"    {line}" for line in render_run(it.similarity, it.top).splitlines()]
+        elif it.nearest:
             lines.append("    ближайшие:")
             for k, r in enumerate(it.nearest, 1):
                 comp = " ".join(f"{a}={b}" for a, b in r["components"].items())

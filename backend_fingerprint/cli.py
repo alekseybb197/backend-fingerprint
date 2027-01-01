@@ -162,6 +162,9 @@ async def _collect(a: argparse.Namespace) -> int:
         print(f"  · {n}", file=sys.stderr)
     for e in fp.errors[:5]:
         print(f"  ! {e}", file=sys.stderr)
+    if record.recorded and not a.no_report:
+        for r in reference.run_reports(db_path, [fp.id], warn=_warn).values():
+            print("\nсходство с накопленными данными:\n" + reference.render_run(r))
     return 0
 
 
@@ -493,6 +496,16 @@ def _db_status(path: Path, as_json: bool) -> int:
 
 
 def _report(a: argparse.Namespace) -> int:
+    if bool(a.model) == bool(a.run):
+        raise CLIError("укажите модель или --run ID")
+    if a.run:
+        with _open_store(a) as store:
+            runs = reference.load(store)
+        if not any(r.fp.id == a.run for r in runs):
+            raise CLIError(f"готового прогона {a.run} со снимком в журнале нет; список — команда history")
+        result = reference.run_report(runs, a.run, _thresholds(a.thresholds))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if a.json else reference.render_run(result, a.top))
+        return 0
     with _open_store(a) as store:
         name = store.resolve_model(a.model)
         if name is None:
@@ -684,6 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("collect", help="снять отпечаток с одного эндпоинта")
     endpoint_args(c, 1.0)
     c.add_argument("--label", required=True, help="метка модели")
+    c.add_argument("--no-report", action="store_true", help="не сравнивать снимок с накопленными данными")
     c.add_argument("--canonical", type=_canonical_arg, metavar="NAME",
                    help="каноническое имя модели, если по имени у провайдера его не узнать; запоминается для этой пары")
     c.add_argument("--trusted", action="store_true", help="пометить как доверенный эталон")
@@ -749,7 +763,8 @@ def build_parser() -> argparse.ArgumentParser:
     lib_arg(h)
 
     rp = sub.add_parser("report", help="выводы по модели: провайдеры против эталона и похожие на неё модели")
-    rp.add_argument("model", help="каноническое имя или имя у провайдера")
+    rp.add_argument("model", nargs="?", help="каноническое имя или имя у провайдера")
+    rp.add_argument("--run", metavar="ID", help="отчёт об одном прогоне против всех остальных")
     rp.add_argument("--top", type=int, default=5, help="сколько ближайших чужих моделей показать")
     rp.add_argument("--thresholds", help="YAML с порогами")
     rp.add_argument("--json", action="store_true")
