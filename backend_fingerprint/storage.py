@@ -18,7 +18,7 @@ from typing import Any
 
 from backend_fingerprint import measurements
 from backend_fingerprint.client import sanitize_url
-from backend_fingerprint.fingerprint import Fingerprint, build_alias, canonical_model, utcnow
+from backend_fingerprint.fingerprint import Fingerprint, build_alias, canonical_model, short_id, utcnow
 from backend_fingerprint.migrations import (BUSY_TIMEOUT_MS, StorageError, drop_unused_models, inspect_version, migrate, model_id_of,
                                             open_read_only, snapshot_file, store_measurements)
 
@@ -303,6 +303,22 @@ class ObservationStore:
         row = self._db().execute("SELECT m.canonical_name FROM runs r JOIN models m ON m.id=r.model_id WHERE r.id=?",
                                  (run_id,)).fetchone()
         return row[0] if row else None
+
+    def resolve_run(self, ref: str) -> str:
+        """Полный id прогона по нему самому, по короткому хвосту или по слову last."""
+        rows = self._db().execute("SELECT id, status FROM runs ORDER BY created_at, rowid").fetchall()
+        ready = [r[0] for r in rows if r[1] == "complete"]
+        if ref in ready:
+            return ref
+        if ref == "last" and ready:
+            return ready[-1]
+        tail = ref.casefold()
+        found = [i for i in ready if short_id(i).casefold() == tail]
+        if len(found) == 1:
+            return found[0]
+        if found:
+            raise StorageError(f"под {ref} подходит несколько прогонов, укажите id целиком: {', '.join(found)}")
+        raise StorageError(f"готового прогона {ref} в журнале нет; короткие id показывает команда history")
 
     def resolve_model(self, name: str) -> str | None:
         """Каноническое имя по самому имени, имени у провайдера или записи с префиксами и суффиксами."""

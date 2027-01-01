@@ -354,7 +354,7 @@ def test_reasoning_instead_of_numbers_is_reported(monkeypatch):
         return "не требуется", None
     monkeypatch.setattr("backend_fingerprint.collector.disable_thinking", missed)
     http, seen = moody(obeys=False)
-    fp = gather(http, "auto")
+    fp = gather(http, "off")
     assert seen["long"] == 24 and fp.numbers == {}  # две попытки, а не четыре
     lost = fp.collection["numbers_rejected"].values()
     assert {(x["reason"], x["reasoning"]) for x in lost} == {("рассуждение вместо ответа", "думаю")}

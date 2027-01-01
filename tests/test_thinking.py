@@ -132,3 +132,70 @@ def test_explicit_gigachat_switch_wins(suite):
     fp = run(suite, handler, mode="auto", extra={"chat_template_kwargs": {"reasoning": True}})
     assert fp.collection["thinking"] == "as-is" and "thinking_via" not in fp.collection
     assert all(b["chat_template_kwargs"] == {"reasoning": True} for b in seen)
+
+
+def relapsing(*, every: int = 1, logprobs: bool = False, long_thinks: bool = False, minimal: bool = True):
+    """Проверку перед сбором проходит, а на пробах рассуждает: так вёл себя pvapi.
+
+    every — рассуждает каждый N-й ответ; long_thinks — только на длинном задании; minimal=False — с reasoning_effort=low ломается.
+    """
+    seen = {"all": 0, "probes": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content)
+        seen["all"] += 1
+        low = "low" in (b.get("reasoning_effort"), (b.get("chat_template_kwargs") or {}).get("reasoning_effort"))
+        if low and not minimal:
+            return httpx.Response(400, text="unknown parameter")
+        prompt = b["messages"][-1]["content"]
+        preflight = "17 * 23" in prompt or b.get("temperature") == 0 or seen["all"] <= 6
+        long = b["max_tokens"] >= 1000 and not low
+        thinks = low or (long if long_thinks else not preflight and seen["probes"] % every == 0)
+        seen["probes"] += not preflight
+        msg = {"content": "ответ " + prompt}
+        if thinks:
+            msg = {"content": "ответ " + prompt if b["max_tokens"] >= 1000 and not long_thinks or low else "", "reasoning": "думаю"}
+        ch = {"index": 0, "message": msg, "finish_reason": "stop" if msg["content"] else "length"}
+        if b.get("logprobs") and logprobs:
+            ch["logprobs"] = {"content": [{"token": "a", "logprob": -0.1, "top_logprobs": [
+                {"token": "a", "logprob": -0.1}, {"token": "b", "logprob": -2.4}]}]}
+        return httpx.Response(200, json={"model": "t", "choices": [ch], "usage": {"prompt_tokens": len(prompt), "completion_tokens": 5}})
+    return handler, seen
+
+
+@pytest.fixture
+def texts(suite):
+    """Набор с числом ответов, достаточным для наблюдения."""
+    suite.sampling.use_n_param, suite.sampling.n, suite.latency = False, 12, None
+    return suite
+
+
+def test_auto_switches_when_reasoning_returns_during_collection(texts):
+    handler, seen = relapsing()
+    fp = run(texts, handler, mode="auto")
+    assert fp.collection["thinking"] == "minimal" and fp.collection["reasoning_share"] == 1.0
+    assert "модель рассуждала в" in fp.collection["thinking_switched"] and "снимок сделан с рассуждениями" in fp.notices[0]
+    assert all(len(v) == 12 for v in fp.samples.values()) and fp.errors == []
+    # Испорченный сбор прерван сразу, а не доведён до конца.
+    assert 0 < fp.collection["traffic"]["discarded_requests"] < fp.collection["traffic"]["requests"]
+    assert run(texts, relapsing()[0], mode="off").collection["thinking"] == "off"  # явный режим не меняется
+
+
+def test_rare_reasoning_does_not_switch(texts):
+    fp = run(texts, relapsing(every=10)[0], mode="auto")
+    assert fp.collection["thinking"] == "off" and 0 < fp.collection["reasoning_share"] < 0.5
+
+
+def test_failed_switch_keeps_first_collection(texts):
+    fp = run(texts, relapsing(minimal=False)[0], mode="auto")
+    assert fp.collection["thinking"] == "off" and any("снять с рассуждениями не удалось" in n for n in fp.notices)
+    assert len(fp.tokenizer_deltas) == len(texts.tokenizer.probes)  # отложенные пробы досняты
+
+
+@pytest.mark.parametrize("logprobs, mode", [(False, "minimal"), (True, "off")])
+def test_partial_switch_prefers_reasoning_only_without_logprobs(texts, logprobs, mode):
+    """На длинном задании рассуждения не отключаются. Ради logprobs остаёмся без рассуждений, иначе беречь нечего."""
+    from backend_fingerprint.probes import load_suite
+    texts.numbers = load_suite("default").numbers
+    fp = run(texts, relapsing(long_thinks=True, logprobs=logprobs)[0], mode="auto")
+    assert fp.collection["thinking"] == mode and ("numbers_skipped" in fp.collection) is logprobs

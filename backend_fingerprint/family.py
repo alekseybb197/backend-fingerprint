@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -37,6 +38,18 @@ TABLE: dict[str, tuple[int, ...]] = {
     "Command R+ и Aya Expanse": (16, 16, 28, 31, 20, 18, 68, 33, 16, 5, 13, 17, 35, 6),
     "Yi": (26, 32, 45, 33, 29, 20, 69, 37, 23, 22, 32, 39, 38, 9),
 }
+
+
+# Имя модели → её токенизатор в TABLE. Имя сверяется с начала: yandex/gpt-pro-5.1 — не GPT-5.1.
+CLAIMS: tuple[tuple[str, str], ...] = (
+    (r"qwen[-_ ]?(3[._][5-8]|4)(?!\d)", "Qwen3.5+"),
+    (r"qwen[-_ ]?(1[._]5|2|2[._]5|3)(?![._]?\d)", "Qwen1.5–Qwen3"),
+    (r"(meta[-_ ])?llama[-_ ]?3(?!\d)", "Llama 3.x"),
+    (r"gpt[-_ ]?(oss|4o|4[._]1|5)(?!\d)", "GPT-4o и gpt-oss (o200k)"),
+    (r"deepseek[-_ ]?(v3|v4|r1)(?!\d)", "DeepSeek V3–V4"),
+    (r"gemma[-_ ]?3(?!\d)", "Gemma 3"),
+    (r"gemma[-_ ]?2(?!\d)", "Gemma 2"),
+)
 
 
 def classify(matched: int, total: int) -> FamilyStatus:
@@ -135,3 +148,19 @@ def describe_family(fp: Fingerprint) -> str | None:
               "different": ", ближайший вариант, семейство не подтверждено",
               "unknown": ", недостаточно проб для классификации"}
     return text + suffix.get(best["status"], "")
+
+
+def claim_check(fp: Fingerprint, name: str) -> tuple[bool, str] | None:
+    """Соответствует ли токенизатор заявленному имени. Эталон в базе для этого не нужен. None — сказать нельзя."""
+    from backend_fingerprint.template import DERIVED
+
+    short = name.rsplit("/", 1)[-1]
+    claimed = None if DERIVED.search(short) else next((t for pattern, t in CLAIMS if re.match(pattern, short, re.I)), None)
+    row = next((r for r in rank_families(fp) if r["family"] == claimed), None)
+    if row is None or row["status"] not in ("same", "different"):
+        return None
+    if row["status"] == "same":
+        return True, f"токенизатор {claimed}, {row['matched']} из {row['total']} проб"
+    seen = family_name(fp)
+    return False, (f"имя обещает токенизатор {claimed}, но совпало {row['matched']} из {row['total']} проб"
+                   + (f", это токенизатор {seen}" if seen else ""))

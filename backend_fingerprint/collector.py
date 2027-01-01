@@ -45,6 +45,8 @@ MIN_RECHECK_SHARE = 0.9
 # Скорость под нагрузкой и соблюдение max_tokens видны только на ответах заметной длины.
 MIN_TIMED_TOKENS = 16
 
+LARGER_LIMIT = 16  # меньше некоторые API не принимают
+WATCH_ANSWERS = 12  # столько ответов достаточно, чтобы заметить, что отключённые рассуждения вернулись
 SHORT_TASKS = 4  # коротких проб в проверке рассуждений перед сбором
 
 
@@ -193,6 +195,7 @@ async def collect(
         thinking_via, thinking_tokens = await limit_thinking(client)
     headroom = REASONING_HEADROOM if thinking == "minimal" else 0
     sem = asyncio.Semaphore(max(1, concurrency))
+    sem_jobs = asyncio.Semaphore(max(1, concurrency))  # пробы начинаются по очереди, чтобы сбор можно было остановить
     probe_hashes, context_hash = bind_request_context(
         suite.probe_hashes(), user_extra, mode=thinking)
     fp = Fingerprint(
@@ -286,6 +289,23 @@ async def collect(
             over_limit["checked"] += 1
             over_limit["exceeded"] += done > limit
 
+    smallest = 1  # max_tokens проб, которым нужен только счётчик токенов запроса
+
+    async def count_prompt(messages: list[dict[str, str]], params: dict[str, Any]) -> ChatResult:
+        """Число токенов запроса. Часть провайдеров при max_tokens=1 отвечает без choices: тогда лимит поднимается."""
+        nonlocal smallest
+        try:
+            return await call(messages, **params | {"max_tokens": smallest})
+        except APIError as e:
+            used = ((e.response_info or {}).get("usage") or {}).get("prompt_tokens")
+            if e.status == 200 and isinstance(used, int) and used > 0:
+                return ChatResult({"choices": [], "usage": {"prompt_tokens": used}}, 0.0)
+            if smallest >= LARGER_LIMIT or e.status != 200:
+                raise
+            result = await call(messages, **params | {"max_tokens": LARGER_LIMIT})
+            smallest = LARGER_LIMIT  # помогло: следующие пробы сразу с ним
+            return result
+
     async def call(messages: list[dict[str, str]], **params: Any) -> ChatResult:
         async with sem:
             result = await client.chat(messages, **params)
@@ -324,6 +344,30 @@ async def collect(
                 # Сетевой сбой или 5xx после ретраев: возможность не определена, это ошибка сбора.
                 err(f"lp: не удалось проверить поддержку logprobs: {e}",
                     error=e, probe=f"lp:{p0.id}", params=lp_params)
+
+    async def with_reasoning(why: str) -> Fingerprint | None:
+        """Снимок заново, с рассуждениями. None — так не получилось, остаётся текущий."""
+        log.warning("%s: снимаю с рассуждениями (minimal)", why)
+        try:
+            again = await collect(original_client, suite, label=label, trusted=trusted, concurrency=concurrency, rng=rng,
+                                  thinking="minimal", recheck=recheck, run_id=run_id, track=track)
+        except (APIError, ThinkingError) as e:
+            fp.notices.append(f"{why}, но снять с рассуждениями не удалось: {e}")
+            track.begin(client)
+            return None
+        again.notices.insert(0, f"{why}: снимок сделан с рассуждениями")
+        again.collection["thinking_switched"] = why
+        again.collection["traffic"]["discarded_requests"] = \
+            again.collection["traffic"].get("discarded_requests", 0) + traffic["requests"]
+        again.summary = summary.build(again)
+        return again
+
+    # Числа так не снять, а вероятностей токенов, ради которых стоило бы остаться без рассуждений, провайдер не даёт.
+    # Сетевой сбой при проверке logprobs отсутствием возможности не считается: он записан в errors.
+    if original_thinking == "auto" and thinking == "off" and numbers_thought and suite.logprobs \
+            and not fp.capabilities["logprobs"] and not fp.errors:
+        if again := await with_reasoning("рассуждения отключаются не на всех заданиях, logprobs провайдер не отдаёт"):
+            return again
 
     # План фиксируется после определения capabilities, но до выполнения заданий.
     # Благодаря этому отсутствие logprobs не выглядит как потеря половины снимка,
@@ -400,7 +444,8 @@ async def collect(
         kind, pid, messages, params = job
         try:
             # 250 чисел — это больше тысячи токенов, а весь ответ приходит одним куском.
-            res = await call(messages, **params, **({"min_timeout_s": NUMBERS_TIMEOUT_S} if kind == "num" else {}))
+            res = await count_prompt(messages, params) if kind in ("base", "tok", "tpl") else \
+                await call(messages, **params, **({"min_timeout_s": NUMBERS_TIMEOUT_S} if kind == "num" else {}))
         except APIError as e:
             if kind == "cap" and e.status in UNSUPPORTED_STATUSES:
                 fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append("не поддерживается")
@@ -482,7 +527,21 @@ async def collect(
                     text = "не JSON"
             fp.diagnostics.setdefault(kind, {}).setdefault(pid, []).append(text)
 
+    watching = original_thinking == "auto" and thinking == "off"
+    postponed: list[tuple[str, str, list[dict[str, str]], dict[str, Any]]] = []
+
+    def reasoning_is_back() -> bool:
+        seen = sum(totals.values())
+        return watching and seen >= WATCH_ANSWERS and reasoning_seen * 2 > seen
+
     async def tracked(job: tuple[str, str, list[dict[str, str]], dict[str, Any]]) -> None:
+        async with sem_jobs:
+            if reasoning_is_back():
+                postponed.append(job)
+                return
+            await finished(job)
+
+    async def finished(job: tuple[str, str, list[dict[str, str]], dict[str, Any]]) -> None:
         try:
             await run(job)
         finally:
@@ -492,6 +551,15 @@ async def collect(
     track.plan(len(jobs) + later)
     track.stage = "пробы"
     await asyncio.gather(*(tracked(j) for j in jobs))
+    if reasoning_is_back():
+        # Проверка перед сбором прошла, но на пробах модель рассуждает: max_tokens рассчитан на прямой ответ, и почти всё потеряно.
+        share = f"{reasoning_seen} из {sum(totals.values())}"
+        if again := await with_reasoning(f"рассуждения отключены, но модель рассуждала в {share} ответов"):
+            return again
+        watching = False
+        track.plan(len(postponed) + later)
+        track.stage = "пробы"
+        await asyncio.gather(*(finished(j) for j in postponed))
     if rates:
         fp.collection["load"] = {"concurrency": max(1, concurrency), "tps": round(median(rates), 1),
                                  "answers": len(rates)}
@@ -537,7 +605,7 @@ async def collect(
     if totals:
         fp.collection["reasoning_share"] = round(reasoning_seen / sum(totals.values()), 4)
 
-    if thinking == "off" and reasoning_seen:
+    if thinking == "off" and reasoning_seen >= summary.RARE_REASONING * sum(totals.values()) and reasoning_seen:
         err(f"рассуждения отключены, но встретились в {reasoning_seen} из {sum(totals.values())} ответов")
 
     for key, reasons in sorted(blanks.items()):

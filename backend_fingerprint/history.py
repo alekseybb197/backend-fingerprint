@@ -9,7 +9,7 @@ from statistics import median
 from typing import Any
 
 from backend_fingerprint.compare import RELATION_TEXT, compare
-from backend_fingerprint.fingerprint import Fingerprint
+from backend_fingerprint.fingerprint import Fingerprint, short_id
 from backend_fingerprint.storage import StorageError
 
 # Запись running старше этого срока осталась от прерванного процесса.
@@ -117,16 +117,16 @@ def build(runs: list[dict[str, Any]], *, drift: bool = False, limit: int = 20,
         out.append({
             "provider": provider, "model": model, "total": len(items), "complete": len(complete),
             "failed": sum(_status(r) in ("failed", "interrupted") for r in items),
-            "last_run": items[-1]["created_at"], "last_verdict": complete[-1]["verdict"] if complete else None,
+            "last_run": items[-1]["created_at"], "last_id": short_id(items[-1]["id"]), "last_verdict": complete[-1]["verdict"] if complete else None,
             "median_tps": round(median(speeds), 1) if speeds else None, "runs": views,
         })
     return out
 
 
 def render_overview(pairs: list[dict[str, Any]]) -> str:
-    rows = [("провайдер", "модель", "прогонов", "сбоев", "последний", "токенов/с", "итог")]
+    rows = [("провайдер", "модель", "прогонов", "сбоев", "последний", "токенов/с", "id", "итог")]
     rows += [(p["provider"], p["model"], str(p["total"]), str(p["failed"]), p["last_run"][:16].replace("T", " "),
-              str(p["median_tps"] or "—"), p["last_verdict"] or "—") for p in pairs]
+              str(p["median_tps"] or "—"), p["last_id"], p["last_verdict"] or "—") for p in pairs]
     widths = [max(len(r[n]) for r in rows) for n in range(len(rows[0]))]
     return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
 
@@ -135,7 +135,7 @@ def render_pair(p: dict[str, Any]) -> str:
     lines = [f"{p['provider']} · {p['model']}: прогонов {p['total']}, сбоев {p['failed']}"
              + (f", медиана {p['median_tps']} токенов/с" if p["median_tps"] else "")]
     for r in p["runs"]:
-        head = f"  {r['created_at'][:16].replace('T', ' ')}  "
+        head = f"  {r['created_at'][:16].replace('T', ' ')}  {short_id(r['id'])}  "
         if r["status"] != "complete":
             lines.append(f"{head}{STATUS_TEXT[r['status']]}" + (f": {r['error'][:160]}" if r["error"] else ""))
             continue

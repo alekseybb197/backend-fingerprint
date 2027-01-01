@@ -154,11 +154,11 @@ def test_scan_reports_similarity_to_everything(scan_env):
     by = {i.spec.label: i for i in items}
     assert by["broken/x"].similarity is None
     # Снимки одного сканирования видят друг друга независимо от порядка.
-    assert by["beta@bf16"].similarity["similar"] and by["prov/mystery"].similarity["claimed"]["verdict"] == "match"
+    assert by["beta@bf16"].similarity["ranking"] and by["prov/mystery"].similarity["claimed"]["band"] == "repeat"
     row = next(r for r in scan_summary(items)["items"] if r["label"] == "prov/mystery")
     assert json.loads(json.dumps(row))["similarity"]["level"] == "ok"
-    assert "beta у prov: совпадает с эталоном" in render_scan(items)
+    assert "beta у prov: похоже на заявленную модель" in render_scan(items)
     items, _ = run_scan(load_scan_config(path), tmp_path / "lib", only=["prov/mystery"])
-    assert items[0].similarity["before"]["status"] == "same"
+    assert items[0].similarity["before"]["like"]["band"] == "repeat"
     items, _ = run_scan(load_scan_config(path), tmp_path / "lib", only=["prov/mystery"], run_compare=False)
     assert items[0].similarity is None
