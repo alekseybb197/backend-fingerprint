@@ -18,19 +18,22 @@ from typing import Any, Callable, Iterable
 import numpy as np
 
 from backend_fingerprint import integrity, numbers, stats, summary
+from backend_fingerprint.collector import bind_request_context
 from backend_fingerprint.compare import Thresholds, _common, compare, fingerprint_distance
 from backend_fingerprint.consensus import _cliques
 from backend_fingerprint.family import SERVER_DEPENDENT
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, LatencyStats, build_alias
 from backend_fingerprint.storage import ObservationStore, StaleReference, StorageError
 
-METHOD = 2             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
+METHOD = 3             # увеличить, если расчёт изменился: сохранённые эталоны пересчитаются
 MIN_PROVIDERS = 3      # меньшее число провайдеров большинства не образует
 MAX_RUNS = 5           # последних ответов источника на одну пробу: старые описывают прежнее состояние провайдера
 MAX_TEXTS, MAX_REPEATS = 48, 6  # семплов и повторов logprobs на пробу от одного источника
 # Наибольшие различия, ещё похожие на повтор той же модели, с запасом: у повторов наблюдались стиль 0,04, вероятности 0,09,
 # тексты 0,017. Незначимый тест сам по себе значит лишь, что данных мало.
 REPEAT_LIMITS = {"tokenizer": 0.0, "logprobs": 0.15, "samples": 0.025, "behavior": 0.1, "numbers": 0.01}
+MIN_TOKENIZER_DIFF = 2  # сколько проб должно разойтись, чтобы говорить о другом токенизаторе
+MODE_TOKENS = 6        # на столько токенов запрос может измениться из-за самого режима рассуждений
 FAVOURITES = 20        # сколько любимых чисел показывать в параметрах
 
 KIND_TEXT = {
@@ -205,8 +208,9 @@ def evidence(c: Fingerprint, r: Fingerprint, th: Thresholds) -> dict[str, list[s
             out["same"].append(name)
     tok = checks["tokenizer"]
     if tok.status == "fail":
-        only_server = {m["probe"] for m in tok.metrics["mismatches"]} <= SERVER_DEPENDENT
-        out["serving" if only_server else "model"].append("tokenizer")
+        # Одна проба расходится и у одной модели: за общим адресом бывают узлы с разными версиями движка.
+        own = {m["probe"] for m in tok.metrics["mismatches"]} - SERVER_DEPENDENT
+        out["model" if len(own) >= MIN_TOKENIZER_DIFF else "serving"].append("tokenizer")
     elif tok.status == "warn":
         out["serving"].append("overhead")
     if checks["template"].metrics.get("mismatches"):
@@ -214,6 +218,53 @@ def evidence(c: Fingerprint, r: Fingerprint, th: Thresholds) -> dict[str, list[s
     out["details"] = [f"{x.name}: {x.detail}" for x in rep.checks
                       if x.name in ("tokenizer", "template", "logprobs", "mmd", "numbers") and x.status in ("fail", "warn")]
     return out
+
+
+MODE_TEXT = {"off": "выключены", "minimal": "сокращены", "as-is": "не менялись"}
+# Условия сбора без своего extra_body: для них известно, что отличается только режим рассуждений.
+MODE_CONTEXTS = {bind_request_context({}, {}, mode=m)[1]: m for m in MODE_TEXT}
+
+
+def across_modes(a: Fingerprint, b: Fingerprint) -> dict[str, Any] | None:
+    """Что можно сказать о снимках, снятых в разных режимах рассуждений.
+
+    Ответы зависят от режима и не сравниваются. Число токенов в запросе от него не зависит, поэтому токенизатор
+    сверить можно. None — режимы одинаковые или условия различаются чем-то ещё.
+    """
+    modes = [MODE_CONTEXTS.get(fp.context_sha256) for fp in (a, b)]
+    if None in modes or modes[0] == modes[1]:
+        return None
+    out: dict[str, Any] = {"mode": modes[0], "other_mode": modes[1]}
+    ids = sorted(a.tokenizer_deltas.keys() & b.tokenizer_deltas.keys()) if a.suite_sha256 == b.suite_sha256 else []
+    if ids:
+        out |= {"tokenizer_total": len(ids), "tokenizer_different": [i for i in ids if a.tokenizer_deltas[i] != b.tokenizer_deltas[i]]}
+        if a.tokenizer_baseline is not None and b.tokenizer_baseline is not None:
+            out["extra_tokens"] = a.tokenizer_baseline - b.tokenizer_baseline
+    return out
+
+
+def _latest(runs: Iterable[Run]) -> Fingerprint | None:
+    return max((r.fp for r in runs), key=lambda f: (f.created_at, f.id), default=None)
+
+
+def _modes(x: dict[str, Any]) -> str:
+    return f"здесь рассуждения {MODE_TEXT[x['mode']]}, там {MODE_TEXT[x['other_mode']]}"
+
+
+def _across_lines(x: dict[str, Any], indent: str) -> list[str]:
+    lines = []
+    if total := x.get("tokenizer_total"):
+        lost = x["tokenizer_different"]
+        text = f"{indent}без учёта режима: токенизатор сходится в {total - len(lost)} из {total} проб"
+        if lost:
+            text += f" (кроме {', '.join(lost)})"
+        if abs(x.get("extra_tokens", 0)) > MODE_TOKENS:
+            text += f"; каждый запрос {'длиннее' if x['extra_tokens'] > 0 else 'короче'} на {abs(x['extra_tokens'])} токенов"
+        lines.append(text)
+    target = "minimal" if "minimal" in (x["mode"], x["other_mode"]) else "as-is"
+    who = "эталон" if x["mode"] == target else "эту пару"
+    lines.append(f"{indent}чтобы сравнить ответы, снимите {who} в том же режиме: collect … --thinking {target}")
+    return lines
 
 
 def relation(e: dict[str, list[str]]) -> str:
@@ -337,7 +388,7 @@ def outliers(runs: list[Run], th: Thresholds | None = None) -> list[dict[str, An
                 out.append(item | {"status": "differs", "signals": e["model"]})
                 continue
             if not e["same"]:  # первый прогон в новых условиях: следующие такие сравнятся уже с ним
-                out.append(item | {"status": "unchecked"})
+                out.append(item | {"status": "unchecked", "across": across_modes(r.fp, _latest(accepted))})
         accepted.append(r)
     return out
 
@@ -345,6 +396,9 @@ def outliers(runs: list[Run], th: Thresholds | None = None) -> list[dict[str, An
 def describe_outlier(o: dict[str, Any]) -> str:
     if o["status"] == "unusable":
         return f"доверенный прогон {o['run']} в эталон не вошёл: {o['reason']}"
+    if o["status"] == "unchecked" and o["across"]:
+        return (f"доверенный прогон {o['run']} — первый в этом режиме ({_modes(o['across'])}), сверить его не с чем; "
+                "следующие такие сравнятся с ним")
     if o["status"] == "unchecked":
         return (f"доверенный прогон {o['run']} не с чем сверить: с прежними доверенными прогонами ({o['compared_with']}) "
                 "мало общих проб или условия сбора другие")
@@ -421,7 +475,9 @@ def assess(ref: Reference, runs: list[Run], th: Thresholds | None = None) -> dic
     runs = sorted(runs, key=lambda r: (r.fp.created_at, r.fp.id))
     source = runs[0].source
     serving = _serving(runs[-MAX_RUNS:])
-    out: dict[str, Any] = {"provider": source[0], "alias": source[1], "variant": runs[0].variant, "runs": len(runs),
+    total = len(runs)
+    runs = [r for r in runs if not r.unusable] or runs  # негодный прогон виден в замечаниях, но о модели не говорит
+    out: dict[str, Any] = {"provider": source[0], "alias": source[1], "variant": runs[0].variant, "runs": total,
                            "in_reference": source in ref.sources, "problems": serving}
     mine = pool([[r.fp for r in runs]], ref.name, like=ref.pooled)
     base = ref.facing(mine, source if any(r in ref.runs for r in runs) else None)
@@ -437,6 +493,8 @@ def assess(ref: Reference, runs: list[Run], th: Thresholds | None = None) -> dic
             "unclear" if confounded and "tokenizer" not in e["model"] else "model"
     elif not e["same"]:
         verdict = "unknown"
+        if across := across_modes(_latest(runs), _latest(r for r in ref.runs if r.source != source or r.trusted) or base):
+            out["across"] = across
     else:
         verdict = "serving" if confounded or serving else "match"
     return out | {"verdict": verdict, "evidence": e, "details": details}
@@ -507,7 +565,7 @@ def trust_warnings(store: ObservationStore, canonical: str | None, run_ids: Iter
     wanted = None if run_ids is None else set(run_ids)
     if wanted is not None and not any(r.trusted and r.fp.id in wanted for r in runs):
         return []
-    return [f"{canonical}: {describe_outlier(o)}" + ("" if o["status"] == "unusable" else
+    return [f"{canonical}: {describe_outlier(o)}" + ("" if o["status"] == "unusable" or o.get("across") else
             f". Проверьте, та ли модель отвечала; снять доверие: library trust {o['run']} --off")
             for o in outliers(runs) if wanted is None or o["run"] in wanted]
 
@@ -541,6 +599,8 @@ def run_report(runs: list[Run], run_id: str, th: Thresholds | None = None) -> di
     if rivals:
         ref = build(rivals, th)
         check = assess(ref, [current], th)
+        if check.get("across"):
+            out["across"] = check["across"]
         out["claimed"] = {"kind": ref.kind, "verdict": check["verdict"], "evidence": check["evidence"], "runs": len(ref.runs),
                           "sources": [{"provider": p, "alias": a} for p, a in ref.sources],
                           "builds": sorted({r.variant for r in ref.runs})}
@@ -598,6 +658,9 @@ def _conclude(r: dict[str, Any]) -> tuple[str, str]:
     if verdict == "match":
         return "ok", "совпадает с эталоном заявленной модели" if r["claimed"]["kind"] != "provisional" else \
             "совпадает с этой моделью у других провайдеров; эталон пока предварительный"
+    if across := r.get("across"):
+        start = "отвечает так же, как в прошлых прогонах, но " if r["before"]["status"] == "same" else ""
+        return "info", f"{start}с эталоном не сравнивалась: режимы разные, {_modes(across)}"
     if r["before"]["status"] == "same":
         return "ok", "отвечает так же, как в прошлых прогонах; у других провайдеров эту модель сверить не с чем"
     hint = f"; похожа на {close}" if close else ""
@@ -684,7 +747,9 @@ def render(r: dict[str, Any], top: int = 5) -> str:
     for p in r["providers"]:
         build_name = f", сборка {p['variant']}" if p["variant"] else ""
         lines.append(f"  {ICONS[p['verdict']]} {p['provider']} / {p['alias']}{build_name}, прогонов {p['runs']}: "
-                     f"{VERDICT_TEXT[p['verdict']]}")
+                     + (f"ответы не сравнивались, режимы разные: {_modes(p['across'])}" if p.get("across") else VERDICT_TEXT[p["verdict"]]))
+        if p.get("across"):
+            lines += _across_lines(p["across"], "       ")
         e = p["evidence"]
         for key, title in (("model", "отличается модель"), ("serving", "отличается обслуживание"), ("same", "сходится")):
             if e[key]:
@@ -727,7 +792,9 @@ def render_run(r: dict[str, Any], top: int = 3) -> str:
         e = c["evidence"]
         facts = [f"{title} {_names(e[key])}" for key, title in (("model", "отличается"), ("serving", "иное обслуживание:"),
                                                                 ("same", "сходится")) if e[key]]
-        lines.append(f"  эталон модели ({kind}, прогонов {c['runs']}): " + ("; ".join(facts) or VERDICT_TEXT[c["verdict"]]))
+        lines.append(f"  эталон модели ({kind}, прогонов {c['runs']}): " + ("; ".join(facts) or ("сняты в другом режиме" if r.get("across") else VERDICT_TEXT[c["verdict"]])))
+        if r.get("across"):
+            lines += _across_lines(r["across"], "    ")
         if e["model"] and any(c["builds"]) and r["variant"] not in c["builds"]:
             lines.append(f"    эталон снят со сборки {', '.join(filter(None, c['builds']))}: отличие может объясняться ею")
     else:

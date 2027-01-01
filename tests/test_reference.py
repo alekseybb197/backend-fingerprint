@@ -9,7 +9,7 @@ from contextlib import closing
 import numpy as np
 import pytest
 
-from backend_fingerprint import cli, numbers, reference
+from backend_fingerprint import cli, numbers, reference, stats
 from backend_fingerprint.compare import Thresholds
 from backend_fingerprint.fingerprint import BLANK_POLICY, EndpointInfo, Fingerprint, canonical_model, default_label
 from backend_fingerprint.reference import Run, assess, build, corrected, pool, report, resemblance
@@ -272,6 +272,60 @@ def test_not_significant_is_not_indistinguishable():
     s = about([b], a)["similar"][0]
     assert not s["indistinguishable"] and s["close"] and s["beyond_repeats"] == ["behavior"]
     assert "похожа, но больше обычного разброса отличается стиль" in reference.render_run(about([b], a))
+
+
+OFF, MINIMAL = ({v: k for k, v in reference.MODE_CONTEXTS.items()}[m] for m in ("off", "minimal"))
+
+
+def in_mode(r, context):
+    r.fp.context_sha256 = context
+    r.fp.probe_hashes = {k: v + context for k, v in r.fp.probe_hashes.items()}
+    return r
+
+
+def test_other_reasoning_mode_is_named_not_counted_as_difference():
+    """Ответы в разных режимах не сравнить, и отчёт должен сказать это прямо, а не «данных мало»."""
+    home = [in_mode(run(1, n, "home", trusted=True), OFF) for n in range(2)]
+    cloud = [in_mode(run(1, n, "cloud"), MINIMAL) for n in (5, 6)]
+    cloud[1].fp.tokenizer_baseline = 38
+    cloud[1].fp.tokenizer_deltas["t0"] = 99
+    r = about([*home, cloud[0]], cloud[1])
+    text = reference.render_run(r)
+    assert r["level"] == "info" and "как в прошлых прогонах, но с эталоном не сравнивалась: режимы разные" in r["conclusion"]
+    assert "токенизатор сходится в 5 из 6 проб (кроме t0); каждый запрос длиннее на 28 токенов" in text
+    assert "снимите эталон в том же режиме: collect … --thinking minimal" in text
+    assert "режимы разные" in reference.render(report([*home, *cloud], "m"))
+    # Эталон в нужном режиме сразу делает пару сравнимой, а прежние прогоны не мешают.
+    matched = in_mode(run(1, 9, "home", trusted=True), MINIMAL)
+    r = about([*home, matched, cloud[0]], cloud[1])
+    assert r["claimed"]["verdict"] == "serving" and "across" not in r
+    warning, = reference.outliers([*home, matched])
+    assert "первый в этом режиме" in reference.describe_outlier(warning)
+    # Чужой extra_body — не режим: что именно отличается, неизвестно.
+    assert reference.across_modes(home[0].fp, in_mode(run(1, 1, "x"), "другой").fp) is None
+
+
+def test_one_tokenizer_probe_does_not_accuse_the_model():
+    """У pvapi одна проба менялась от прогона к прогону: за адресом разные узлы."""
+    for changed, verdict in ((1, "serving"), (2, "model")):
+        other = run(1, 5, "cloud")
+        for n in range(changed):
+            other.fp.tokenizer_deltas[f"t{n}"] = 99
+        pair, = report([run(1, 1, "home", trusted=True), other], "m")["providers"]
+        assert pair["verdict"] == verdict
+
+
+def test_failed_run_does_not_speak_for_the_pair():
+    bad = run(1, 5, "cloud", prompts=0)
+    bad.fp.tokenizer_deltas = {k: 99 for k in bad.fp.tokenizer_deltas}
+    pair, = report([run(1, 1, "home", trusted=True), bad, run(1, 6, "cloud")], "m")["providers"]
+    assert pair["verdict"] == "match" and pair["runs"] == 2
+
+
+def test_edge_whitespace_is_not_a_difference():
+    plain = {"s": ["Ответ модели.", "Другой ответ."]}
+    spaced = {"s": ["\n\n" + t for t in plain["s"]]}
+    assert stats.distribution_similarity(plain, spaced) == stats.distribution_similarity(plain, plain)
 
 
 def test_run_report_with_unusable_snapshots():
